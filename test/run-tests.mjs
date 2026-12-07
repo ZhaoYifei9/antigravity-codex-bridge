@@ -609,3 +609,77 @@ it("renders only the controls appropriate for each approval request", () => {
   assert.match(unknown, /Read only/);
   assert.doesNotMatch(unknown, /<button|data-answer-form/);
 });
+
+it("archives turn telemetry to JSONL on disk and returns compact snapshots by default with verbose opt-in", () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-bridge-telemetry-"));
+  try {
+    const c = new CodexAppServerClient({ mode: "daemon", dataDir });
+    c.transport = { connected: true, removeAllListeners() {}, close() {} };
+    c.initialized = true;
+
+    c._handleNotification("turn/started", {
+      threadId: "thr_tel",
+      turn: { id: "turn_tel", status: "inProgress" },
+    });
+    c._handleNotification("item/started", {
+      threadId: "thr_tel",
+      turnId: "turn_tel",
+      item: { type: "commandExecution", id: "cmd_1", command: "npm test\n# extra multi-line detail" },
+    });
+    c._handleNotification("item/completed", {
+      threadId: "thr_tel",
+      turnId: "turn_tel",
+      item: {
+        type: "commandExecution",
+        id: "cmd_1",
+        command: "npm test\n# extra multi-line detail",
+        cwd: "/tmp",
+        status: "completed",
+        exitCode: 0,
+        aggregatedOutput: "x".repeat(2000),
+      },
+    });
+    c._handleNotification("turn/diff/updated", {
+      threadId: "thr_tel",
+      turnId: "turn_tel",
+      diff: "d".repeat(5000),
+    });
+
+    const activeCompact = c.getTurnSnapshot("thr_tel", "turn_tel");
+    assert.equal(activeCompact.status, "inProgress");
+    assert.equal(activeCompact.recentEvents, undefined);
+    assert.equal(activeCompact.items, undefined);
+    assert.ok(Array.isArray(activeCompact.recentActivity) && activeCompact.recentActivity.length > 0);
+    assert.equal(activeCompact.diff.length, 3000);
+    assert.equal(activeCompact.diffTruncated, true);
+    assert.equal(activeCompact.itemSummary[0].command, "npm test");
+    assert.equal(activeCompact.itemSummary[0].outputPreview, undefined);
+    assert.ok(activeCompact.telemetryLogPath && fs.existsSync(activeCompact.telemetryLogPath));
+
+    const verboseSnap = c.getTurnSnapshot("thr_tel", "turn_tel", { verbose: true });
+    assert.ok(Array.isArray(verboseSnap.items) && verboseSnap.items[0].outputPreview.length === 1500);
+    assert.ok(Array.isArray(verboseSnap.recentEvents) && verboseSnap.recentEvents.length >= 3);
+    assert.equal(verboseSnap.diff.length, 5000);
+
+    c._handleNotification("turn/completed", {
+      threadId: "thr_tel",
+      turn: {
+        id: "turn_tel",
+        status: "completed",
+        items: [{ type: "agentMessage", id: "m1", text: "All tests passed." }],
+      },
+    });
+    const doneCompact = c.getTurnSnapshot("thr_tel", "turn_tel");
+    assert.equal(doneCompact.status, "completed");
+    assert.equal(doneCompact.assistantText, "All tests passed.");
+    assert.equal(doneCompact.recentActivity, undefined);
+    assert.equal(doneCompact.recentEvents, undefined);
+
+    const logLines = fs.readFileSync(doneCompact.telemetryLogPath, "utf8").trim().split("\n");
+    assert.ok(logLines.length >= 4);
+    assert.ok(logLines.some((l) => l.includes("turn/diff/updated")));
+    assert.ok(logLines.some((l) => l.includes("turn/completed")));
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

@@ -14,6 +14,10 @@ Unlike single-mode wrappers, **Antigravity Codex Bridge** combines:
 - **Full Thread, Worktree, Turn & Approval Control** — Git worktree thread launching, non-resuming paginated reads, mid-turn steering (`turn/steer`), interruption (`turn/interrupt`), code review (`review/start`), multimodal `localImages`, JSON Schema `outputSchema`, `fork` / `compact` / `revert` / `archive`, bidirectional approval handling, and an opt-in raw `codex_rpc` escape hatch.
 - **Built-in Antigravity MCP App Control Center** — Available from both the **Left Sidebar** (`global`) and **Side Pane** (`aux_pane`): live thread list & turn inspector, one-click approval queue, bidirectional `~/.codex/config.toml` model & reasoning-effort settings, and live account quota bars — powered by `visibility: ["app"]` tools that consume zero model context.
 
+## Architecture
+
+![Antigravity Codex Bridge Architecture](./assets/architecture.svg)
+
 ## Prerequisites
 
 - **Node.js** `>= 20.0.0` (zero runtime `npm install` required; `ui/dist/app.html` is pre-bundled)
@@ -50,8 +54,8 @@ Antigravity discovers the plugin automatically (no restart required).
 | `codex_start_thread` | Create a new thread on the shared daemon, optionally opening the project with `openInDesktop: true` |
 | `codex_create_worktree_thread` | Create a locked Git worktree at a commit/branch and start a Codex thread inside it. Set `openInDesktop: true` to open the worktree in Codex Desktop |
 | `codex_resume_thread` | Attach to an existing shared thread on the daemon |
-| `codex_send_turn` | Run a prompt (`localImages`, `outputSchema`, `effort`, sync wait or async background + MCP progress) |
-| `codex_poll_thread` | Inspect live turn output, items, plan, diff, context usage warning (`>=80%`), and pending approvals |
+| `codex_send_turn` | Run a prompt (`localImages`, `outputSchema`, `effort`, sync wait or async background + MCP progress); returns compact snapshots by default (`verbose: true` for raw events) and archives full telemetry to `telemetryLogPath` |
+| `codex_poll_thread` | Inspect live turn output, compact item summary, diff preview, context usage warning (`>=80%`), pending approvals, and `telemetryLogPath` (`verbose: true` for raw events) |
 | `codex_steer_turn` | Steer an actively running turn (`turn/steer`) with text/images without cancelling it |
 | `codex_interrupt_turn` | Interrupt an actively running turn (`turn/interrupt`) |
 | `codex_review` | Run structured code review (`uncommittedChanges`, `baseBranch`, `commit`, or `custom`) |

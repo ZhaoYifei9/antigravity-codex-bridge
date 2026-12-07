@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { approvalThreadId, compactThread, summarizeItem } from "./codex-client.mjs";
+import { approvalThreadId, compactThread, compactTurnItem, summarizeItem } from "./codex-client.mjs";
 import { buildUserInput } from "./validators.mjs";
 import { createGitWorktree } from "./worktrees.mjs";
 
@@ -220,7 +220,11 @@ export const TOOLS = [
           type: "boolean",
           description: "When prompt is provided, wait for completion/approval (default true).",
         },
-        timeoutSec: { type: "number", description: "Max wait seconds (default 120)." },
+        timeoutSec: { type: "number", description: "Max wait seconds (default 120; keep <= 120s to avoid host MCP timeouts)." },
+        verbose: {
+          type: "boolean",
+          description: "Include full raw items, diff (up to 14KB), and recentEvents instead of the default compact summary (default false).",
+        },
       },
     },
   },
@@ -281,7 +285,11 @@ export const TOOLS = [
         },
         timeoutSec: {
           type: "number",
-          description: "Max wait seconds when wait=true (default 120, max 600).",
+          description: "Max wait seconds when wait=true (default 120, max 600; keep <= 120s for most MCP hosts and poll for longer runs).",
+        },
+        verbose: {
+          type: "boolean",
+          description: "Include full raw items, diff (up to 14KB), and recentEvents instead of the default compact summary (default false). Full telemetry is archived to telemetryLogPath when CODEX_BRIDGE_DATA_DIR is set.",
         },
       },
     },
@@ -289,7 +297,7 @@ export const TOOLS = [
   {
     name: "codex_poll_thread",
     description:
-      "Inspect live status, accumulated assistant output, items, plan, diff, context window usage, and pending approvals for a thread. Optionally wait up to waitSec seconds for completion or approval.",
+      "Inspect live status, accumulated assistant output, compact item summary, diff preview, context window usage, pending approvals, and telemetryLogPath for a thread. Optionally wait up to waitSec seconds for completion or approval.",
     inputSchema: {
       type: "object",
       required: ["threadId"],
@@ -298,7 +306,11 @@ export const TOOLS = [
         turnId: { type: "string", description: "Optional specific turn ID." },
         waitSec: {
           type: "number",
-          description: "Optional seconds to wait for turn completion or approval (default 0, max 300).",
+          description: "Optional seconds to wait for turn completion or approval (default 0, max 300; keep <= 120s for most MCP hosts).",
+        },
+        verbose: {
+          type: "boolean",
+          description: "Include full raw items, diff (up to 14KB), and recentEvents instead of the default compact summary (default false).",
         },
       },
     },
@@ -355,7 +367,11 @@ export const TOOLS = [
         title: { type: "string", description: "Optional commit title for targetType='commit'." },
         instructions: { type: "string", description: "Required for targetType='custom'." },
         wait: { type: "boolean", description: "Wait for review completion (default true)." },
-        timeoutSec: { type: "number", description: "Max wait seconds (default 180)." },
+        timeoutSec: { type: "number", description: "Max wait seconds (default 120)." },
+        verbose: {
+          type: "boolean",
+          description: "Include full raw items, diff (up to 14KB), and recentEvents instead of the default compact summary (default false).",
+        },
       },
     },
   },
@@ -730,7 +746,7 @@ function buildApprovalResult(existing, args) {
   return args.rawResult;
 }
 
-async function runTurnAndOptionallyWait(client, threadId, params, { wait, timeoutSec, emitProgress }) {
+async function runTurnAndOptionallyWait(client, threadId, params, { wait, timeoutSec, emitProgress, verbose = false }) {
   let res;
   try {
     res = await client.request("turn/start", params);
@@ -744,7 +760,7 @@ async function runTurnAndOptionallyWait(client, threadId, params, { wait, timeou
   client.recordTurn(threadId, res.turn);
 
   if (!wait) {
-    return { started: true, ...client.getTurnSnapshot(threadId, turnId) };
+    return { started: true, ...client.getTurnSnapshot(threadId, turnId, { verbose }) };
   }
 
   let progressCount = 0;
@@ -765,7 +781,7 @@ async function runTurnAndOptionallyWait(client, threadId, params, { wait, timeou
   let snap;
   try {
     const timeoutMs = Math.min(600, Math.max(1, Number(timeoutSec ?? 120))) * 1000;
-    snap = await client.waitForTurn(threadId, turnId, timeoutMs);
+    snap = await client.waitForTurn(threadId, turnId, timeoutMs, { verbose });
   } finally {
     if (emitProgress) {
       client.off("progress", onProgress);
@@ -781,7 +797,12 @@ async function runTurnAndOptionallyWait(client, threadId, params, { wait, timeou
       const match = (full?.thread?.turns || []).find((t) => t.id === turnId);
       if (match && Array.isArray(match.items)) {
         const summaries = match.items.map(summarizeItem).filter(Boolean);
-        snap.items = summaries;
+        if (verbose) {
+          snap.items = summaries;
+        } else {
+          const compact = summaries.map(compactTurnItem).filter(Boolean);
+          if (compact.length > 0) snap.itemSummary = compact;
+        }
         snap.assistantText = summaries
           .filter((x) => x.type === "agentMessage" && x.text)
           .map((x) => x.text)
@@ -1095,6 +1116,7 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
             wait: args.wait !== false,
             timeoutSec: args.timeoutSec ?? 120,
             emitProgress: ctx.emitProgress,
+            verbose: Boolean(args.verbose),
           }
         ) : null;
 
@@ -1157,6 +1179,7 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         wait: args.wait !== false,
         timeoutSec: args.timeoutSec ?? 120,
         emitProgress: ctx.emitProgress,
+        verbose: Boolean(args.verbose),
       });
       return { data: result };
     }
@@ -1167,9 +1190,10 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
       const st = client._getThreadState(threadId);
       const turnId = args.turnId || st.activeTurnId || st.lastTurnId;
       const waitSec = Math.min(300, Math.max(0, Number(args.waitSec ?? 0)));
+      const verbose = Boolean(args.verbose);
       const data = waitSec > 0 && turnId
-        ? await client.waitForTurn(threadId, turnId, waitSec * 1000)
-        : client.getTurnSnapshot(threadId, turnId);
+        ? await client.waitForTurn(threadId, turnId, waitSec * 1000, { verbose })
+        : client.getTurnSnapshot(threadId, turnId, { verbose });
       return { data };
     }
 
@@ -1235,11 +1259,12 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
       const turnId = res?.turn?.id;
       client.recordTurn(threadId, res?.turn);
       const wait = args.wait !== false;
+      const verbose = Boolean(args.verbose);
       if (!wait || !turnId) {
-        return { data: { started: true, ...client.getTurnSnapshot(threadId, turnId), raw: res } };
+        return { data: { started: true, ...client.getTurnSnapshot(threadId, turnId, { verbose }), raw: res } };
       }
-      const timeoutMs = Math.min(600, Math.max(1, Number(args.timeoutSec ?? 180))) * 1000;
-      return { data: await client.waitForTurn(threadId, turnId, timeoutMs) };
+      const timeoutMs = Math.min(600, Math.max(1, Number(args.timeoutSec ?? 120))) * 1000;
+      return { data: await client.waitForTurn(threadId, turnId, timeoutMs, { verbose }) };
     }
 
     case "codex_manage_thread": {

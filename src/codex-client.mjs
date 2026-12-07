@@ -119,6 +119,71 @@ export function summarizeItem(item) {
   }
 }
 
+export function compactTurnItem(item) {
+  if (!item || typeof item !== "object") return null;
+  const firstLine = (s, max = 140) => {
+    const line = String(s || "").split(/\r?\n/, 1)[0].trim();
+    return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+  };
+  switch (item.type) {
+    case "commandExecution":
+      return {
+        type: "commandExecution",
+        command: firstLine(item.command, 140),
+        status: item.status,
+        exitCode: item.exitCode ?? null,
+      };
+    case "fileChange":
+      return {
+        type: "fileChange",
+        status: item.status,
+        files: (item.changes || []).map((c) => c.path).filter(Boolean),
+      };
+    case "mcpToolCall":
+      return {
+        type: "mcpToolCall",
+        server: item.server,
+        tool: item.tool,
+        status: item.status,
+      };
+    case "plan":
+      return {
+        type: "plan",
+        text: typeof item.text === "string" ? item.text.slice(0, 600) : "",
+      };
+    default:
+      return null;
+  }
+}
+
+function formatActivityLine(evt) {
+  if (!evt || typeof evt !== "object") return null;
+  const clip = (s, max = 110) => {
+    const line = String(s || "").split(/\r?\n/, 1)[0].trim();
+    return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+  };
+  switch (evt.type) {
+    case "item/started":
+      return evt.itemType === "commandExecution" && evt.command
+        ? `Running: ${clip(evt.command)}`
+        : `Started ${evt.itemType || "item"}`;
+    case "item/completed":
+      return `Completed ${evt.itemType || "item"}`;
+    case "turn/started":
+      return "Turn started";
+    case "turn/completed":
+      return `Turn ${evt.status || "completed"}`;
+    case "approval_requested":
+      return `Approval requested: ${evt.method || "request"}`;
+    case "approval_responded":
+      return `Approval responded: ${evt.method || "request"}`;
+    case "error":
+      return `Error: ${clip(typeof evt.error === "string" ? evt.error : evt.error?.message || "unknown")}`;
+    default:
+      return evt.type ? String(evt.type) : null;
+  }
+}
+
 export function compactThread(t) {
   if (!t || typeof t !== "object") return t;
   const parentFromSource =
@@ -174,6 +239,10 @@ export class CodexAppServerClient extends EventEmitter {
     this.activeMode = null;
 
     this.enableRawRpc = options.enableRawRpc ?? process.env.CODEX_BRIDGE_ENABLE_RAW_RPC === "1";
+    this.dataDir = options.dataDir !== undefined
+      ? options.dataDir
+      : (process.env.CODEX_BRIDGE_DATA_DIR || null);
+    this._telemetryDirReady = false;
     this.connectionEpoch = 0;
     this.approvalIdEpochs = new Map(); // remember reused IDs so stale unversioned replies cannot apply
     this.nextId = 1;
@@ -226,6 +295,7 @@ export class CodexAppServerClient extends EventEmitter {
         itemsByTurn: new Map(),
         diffByTurn: new Map(),
         planByTurn: new Map(),
+        telemetryLogByTurn: new Map(),
         tokenUsage: null,
         recentEvents: [],
         updatedAt: Date.now(),
@@ -233,6 +303,31 @@ export class CodexAppServerClient extends EventEmitter {
       this.threads.set(threadId, st);
     }
     return st;
+  }
+
+  _archiveTelemetry(threadId, turnId, record) {
+    if (!this.dataDir || !threadId) return null;
+    try {
+      const telemetryDir = path.join(this.dataDir, "telemetry");
+      if (!this._telemetryDirReady) {
+        fs.mkdirSync(telemetryDir, { recursive: true });
+        this._telemetryDirReady = true;
+      }
+      const safe = (val, fallback) =>
+        String(val || fallback).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+      const effectiveTurn = turnId || "general";
+      const filePath = path.join(
+        telemetryDir,
+        `${safe(threadId, "thread")}-${safe(effectiveTurn, "general")}.jsonl`
+      );
+      fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
+      if (turnId) {
+        this._getThreadState(threadId).telemetryLogByTurn.set(turnId, filePath);
+      }
+      return filePath;
+    } catch {
+      return null;
+    }
   }
 
   _pushEvent(threadId, event) {
@@ -244,6 +339,7 @@ export class CodexAppServerClient extends EventEmitter {
     if (st.recentEvents.length > 80) {
       st.recentEvents.splice(0, st.recentEvents.length - 80);
     }
+    this._archiveTelemetry(threadId, event.turnId || st.activeTurnId || st.lastTurnId, record);
     this.emit("threadEvent", { threadId, event: record });
   }
 
@@ -684,6 +780,7 @@ export class CodexAppServerClient extends EventEmitter {
             type: method,
             turnId: params.turnId,
             itemType: params.item.type,
+            ...(summary ? { item: summary } : {}),
           });
         }
         break;
@@ -694,6 +791,12 @@ export class CodexAppServerClient extends EventEmitter {
           const st = this._getThreadState(threadId);
           st.diffByTurn.set(params.turnId, params.diff);
           st.updatedAt = Date.now();
+          this._archiveTelemetry(threadId, params.turnId, {
+            at: new Date().toISOString(),
+            type: method,
+            turnId: params.turnId,
+            diff: params.diff,
+          });
         }
         break;
       }
@@ -762,8 +865,8 @@ export class CodexAppServerClient extends EventEmitter {
     if (!fromNotification) this._notifyWaiters();
   }
 
-  waitForTurn(threadId, turnId, timeoutMs = 120000) {
-    const snapshot = () => this.getTurnSnapshot(threadId, turnId);
+  waitForTurn(threadId, turnId, timeoutMs = 120000, { verbose = false } = {}) {
+    const snapshot = () => this.getTurnSnapshot(threadId, turnId, { verbose });
     const initial = snapshot();
     if (initial.status !== "inProgress" || timeoutMs <= 0) {
       return Promise.resolve(initial);
@@ -775,7 +878,21 @@ export class CodexAppServerClient extends EventEmitter {
         this.waiters.delete(entry);
         const current = snapshot();
         // A timeout is local to this call; the underlying turn is still live.
-        resolve(current.status === "inProgress" ? { ...current, status: "timeout" } : current);
+        if (current.status === "inProgress") {
+          const withTimeout = { ...current, status: "timeout" };
+          if (!verbose && !withTimeout.recentActivity) {
+            const st = this.threads.get(threadId);
+            const lines = (st ? st.recentEvents : [])
+              .filter((e) => !turnId || !e.turnId || e.turnId === turnId)
+              .map(formatActivityLine)
+              .filter(Boolean)
+              .slice(-5);
+            if (lines.length > 0) withTimeout.recentActivity = lines;
+          }
+          resolve(withTimeout);
+        } else {
+          resolve(current);
+        }
       }, timeoutMs);
       this.waiters.add(entry);
     });
@@ -799,7 +916,7 @@ export class CodexAppServerClient extends EventEmitter {
     };
   }
 
-  getTurnSnapshot(threadId, turnId = null) {
+  getTurnSnapshot(threadId, turnId = null, { verbose = false } = {}) {
     const st = this.threads.get(threadId);
     const effectiveTurnId = turnId || st?.activeTurnId || st?.lastTurnId || null;
     const turn = st?.turns.get(effectiveTurnId);
@@ -830,6 +947,36 @@ export class CodexAppServerClient extends EventEmitter {
     const plan = effectiveTurnId
       ? st?.planByTurn.get(effectiveTurnId) || null
       : null;
+    const telemetryLogPath = effectiveTurnId
+      ? st?.telemetryLogByTurn.get(effectiveTurnId) || null
+      : null;
+
+    if (verbose) {
+      return {
+        threadId,
+        turnId: effectiveTurnId,
+        status,
+        error: turn?.error ?? null,
+        assistantText: text,
+        items,
+        plan,
+        diff: diff ? diff.slice(0, 14000) : null,
+        contextUsage: this.getContextWarning(threadId),
+        pendingApprovals: approvals,
+        recentEvents: st ? st.recentEvents.slice(-15) : [],
+        ...(telemetryLogPath ? { telemetryLogPath } : {}),
+      };
+    }
+
+    const itemSummary = items.map(compactTurnItem).filter(Boolean);
+    const recentActivity =
+      status === "inProgress" || status === "timeout" || status === "failed"
+        ? (st ? st.recentEvents : [])
+            .filter((e) => !effectiveTurnId || !e.turnId || e.turnId === effectiveTurnId)
+            .map(formatActivityLine)
+            .filter(Boolean)
+            .slice(-5)
+        : [];
 
     return {
       threadId,
@@ -837,12 +984,16 @@ export class CodexAppServerClient extends EventEmitter {
       status,
       error: turn?.error ?? null,
       assistantText: text,
-      items,
-      plan,
-      diff: diff ? diff.slice(0, 14000) : null,
+      ...(plan ? { plan } : {}),
+      ...(itemSummary.length > 0 ? { itemSummary } : {}),
+      ...(diff ? {
+        diff: diff.slice(0, 3000),
+        ...(diff.length > 3000 ? { diffTruncated: true } : {}),
+      } : {}),
       contextUsage: this.getContextWarning(threadId),
       pendingApprovals: approvals,
-      recentEvents: st ? st.recentEvents.slice(-15) : [],
+      ...(recentActivity.length > 0 ? { recentActivity } : {}),
+      ...(telemetryLogPath ? { telemetryLogPath } : {}),
     };
   }
 

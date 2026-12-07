@@ -15,6 +15,10 @@
 - **全生命周期控制**：支持一键创建隔离 Git Worktree 线程（`codex_create_worktree_thread`）、无损不唤醒读历史、多图输入（`localImages`）、结构化输出（`outputSchema`）、中途纠偏（`turn/steer`）、随时打断（`turn/interrupt`）、代码审查（`review/start`）、上下文压缩（`compact`）、线程分叉（`fork`）、历史回退（`revert`）、双向审批队列，以及按需开启的底层 `codex_rpc` 直通。
 - **内置 Antigravity 侧边栏控制台（MCP App）**：同时支持左侧栏（`global`）与侧边面板（`aux_pane`）入口，提供 **会话列表与详情查看、一键审批队列、双向同步 `~/.codex/config.toml` 模型/推理强度配置、账号实时额度进度条**，UI 通信走 `visibility: ["app"]` 专用工具，零模型上下文消耗。
 
+## 架构与工作流
+
+![Antigravity Codex Bridge 架构图](./assets/architecture.svg)
+
 ## 安装方式
 
 直接克隆到 Antigravity 插件目录（无需 `npm install`，运行时零外部依赖）：
@@ -34,7 +38,7 @@ ln -s /path/to/antigravity-codex-bridge ~/.gemini/config/plugins/antigravity-cod
 
 - **控制台与状态**：`codex_control_center`、`codex_status`、`codex_list_models`
 - **会话与 Worktree**：`codex_list_threads`、`codex_read_thread`、`codex_start_thread`、`codex_create_worktree_thread`、`codex_resume_thread`、`codex_manage_thread`（`fork`/`compact`/`rename`/`archive`/`unarchive`/`revert`/`delete`）
-- **运行与实时控制**：`codex_send_turn`、`codex_poll_thread`、`codex_steer_turn`、`codex_interrupt_turn`、`codex_review`
+- **运行与实时控制**：`codex_send_turn`（默认返回精简摘要并自动归档完整遥测到 `telemetryLogPath`，需要原始日志时传 `verbose: true`）、`codex_poll_thread`、`codex_steer_turn`、`codex_interrupt_turn`、`codex_review`
 - **桌面联动**：`codex_open_project` 接收本地目录 `path`，验证后通过 `codex app <path>` 打开 Codex 桌面端，不新建会话。`codex_start_thread` 和 `codex_create_worktree_thread` 支持 `openInDesktop: true`，创建后打开项目目录或 worktree。控制台有工作目录的线程卡片也可点击「在桌面端打开」。
 - **安全审批与底层直通**：`codex_respond_approval`、`codex_rpc`（默认关闭）。
 

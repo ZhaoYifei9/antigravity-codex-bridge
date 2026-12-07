@@ -39,13 +39,16 @@ and the Codex Desktop app.
      worktree in Desktop. The Control Center offers **Open in Desktop** for
      threads with a working directory.
 3. **Run, monitor, steer, or interrupt turns**:
-   - Use `codex_send_turn` (`wait: true` for normal tasks, `wait: false` for
-     long background tasks). Supports `localImages`, JSON Schema `outputSchema`,
-     and `effort`.
-   - Use `codex_poll_thread` (`waitSec` optional) to monitor in-progress turns.
-     `timeout` means the wait ended while the turn was still running.
-     `disconnected` means the bridge lost the connection and cannot confirm
-     the outcome.
+   - Use `codex_send_turn` (`wait: true` with `timeoutSec <= 120` for normal
+     tasks, or `wait: false` for long background tasks). Supports `localImages`,
+     JSON Schema `outputSchema`, and `effort`.
+   - Snapshots are compact by default to keep model context clean; full raw
+     events, command outputs, and diffs are archived to `telemetryLogPath` on
+     disk (read on demand or pass `verbose: true`).
+   - Use `codex_poll_thread` (`waitSec <= 120` recommended) to monitor
+     in-progress turns. `timeout` means the wait ended while the turn was still
+     running. `disconnected` means the bridge lost the connection and cannot
+     confirm the outcome.
    - Use `codex_steer_turn` to inject mid-turn course corrections without
      restarting.
    - Use `codex_interrupt_turn` to stop an active turn.
