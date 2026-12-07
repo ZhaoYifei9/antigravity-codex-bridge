@@ -270,10 +270,18 @@ function main() {
   process.on("SIGTERM", shutdown);
 }
 
-const isEntry =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      fs.realpathSync(process.argv[1]) ===
+      fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
 
-if (isEntry) {
+if (isEntryPoint()) {
   main();
 }

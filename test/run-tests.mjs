@@ -256,4 +256,37 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
     assert.throws(() => validateLocalImages(["/nonexistent/file.png"]), /does not exist/);
     assert.throws(() => validateLocalImages(["\\\\server\\share\\x.png"]), /UNC/);
   });
+
+  it("boots MCP server cleanly when invoked through a symlinked plugin path", async () => {
+    const { spawn } = await import("node:child_process");
+    const readline = await import("node:readline");
+    const linkDir = path.join(tmpBase, "symlinked-plugin");
+    fs.symlinkSync(path.resolve(process.cwd()), linkDir);
+    const proc = spawn("node", [path.join(linkDir, "src", "server.mjs")], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: proc.stdout });
+    const response = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Symlink server timed out")), 5000);
+      rl.once("line", (line) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(line));
+      });
+      proc.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Server exited early with code ${code}`));
+      });
+      proc.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+        }) + "\n"
+      );
+    });
+    proc.stdin.end();
+    rl.close();
+    assert.equal(response.result.serverInfo.name, "antigravity-codex-bridge");
+  });
 });
