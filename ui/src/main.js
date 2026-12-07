@@ -805,7 +805,7 @@ function renderSettingsTab() {
     </div>`;
 }
 
-const BRAND_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="20" height="20"><g fill="none" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"><path d="M62 42 82 22h13l11 11v13L77 75H63l-6-6" stroke="#6948EB"/><path d="M66 86 46 106H33L22 95V82l29-29h14l6 6" stroke="#A24BDB"/></g></svg>`;
+const BRAND_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="18" height="18"><g fill="none" stroke="currentColor" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"><path d="M62 42 82 22h13l11 11v13L77 75H63l-6-6"/><path d="M66 86 46 106H33L22 95V82l29-29h14l6 6" opacity="0.72"/></g></svg>`;
 
 function render() {
   const root = document.getElementById("app");
