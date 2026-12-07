@@ -12,7 +12,7 @@ Unlike single-mode wrappers, **Antigravity Codex Bridge** combines:
 - **Shared Local Daemon Control (`daemon` mode, default)** — Connects directly over RFC 6455 WebSocket to `$CODEX_HOME/app-server-control/app-server-control.sock` (or `codex app-server proxy` on Windows) and auto-starts `codex app-server daemon start` if needed. Threads stay 100% live and synced with Codex CLI (`codex agents`, `codex --remote`) and the Codex Desktop app.
 - **Optional Isolated Subprocess (`stdio` mode)** — Set `CODEX_BRIDGE_MODE=stdio` (or `CODEX_BRIDGE_STDIO_FALLBACK=1`) to run an isolated `codex app-server --listen stdio://` child process.
 - **Full Thread, Worktree, Turn & Approval Control** — Git worktree thread launching, non-resuming paginated reads, mid-turn steering (`turn/steer`), interruption (`turn/interrupt`), code review (`review/start`), multimodal `localImages`, JSON Schema `outputSchema`, `fork` / `compact` / `revert` / `archive`, bidirectional approval handling, and an opt-in raw `codex_rpc` escape hatch.
-- **Built-in Antigravity MCP App Control Center** — Available from both the **Left Sidebar** (`global`) and **Side Pane** (`aux_pane`): live thread list & turn inspector, one-click approval queue, bidirectional `~/.codex/config.toml` model & reasoning-effort settings, and live account quota bars — powered by `visibility: ["app"]` tools that consume zero model context.
+- **Built-in Antigravity MCP App Control Center** — Automatically appears in both the **Left Sidebar** (`global`) and **Side Pane** (`aux_pane`) upon installation: Codex-style two-level **Project → Task** hierarchy, IME-safe search, all-provider & subagent filters, cursor pagination, one-click approval queue, bidirectional `~/.codex/config.toml` model & reasoning-effort settings, and live account quota bars — powered by `visibility: ["app"]` tools that consume zero model context.
 
 ## Architecture
 
@@ -24,22 +24,56 @@ Unlike single-mode wrappers, **Antigravity Codex Bridge** combines:
 - **Codex CLI** installed and logged in (`codex login`)
 - **Git** (optional, required for `codex_create_worktree_thread`)
 
-## Installation
+## Quick Install Guide
 
-Clone directly into Antigravity's global plugins directory:
+### Recommended: One-Prompt Safe Agent Install (with Preflight & Safety Gates)
+
+If Antigravity is running, simply copy and paste the prompt below into your current conversation. The agent will **verify your environment and check for conflicts first** (never overwriting existing configs or touching credentials), install with zero runtime dependencies, and run a self-check:
+
+```text
+Please safely install the Antigravity plugin https://github.com/ZhaoYifei9/antigravity-codex-bridge:
+1. Preflight checks: verify my OS, Node.js (>= 20.0.0), git, and whether the `codex` CLI is installed. If anything is missing or outdated, stop and tell me how to install/upgrade it instead of forcing ahead.
+2. Conflict & safety gates: check whether ~/.gemini/config/plugins/antigravity-codex-bridge (or %USERPROFILE%\.gemini\config\plugins\antigravity-codex-bridge on Windows) already exists; if it does, ask me whether to update via `git pull` or skip—never delete or overwrite without confirmation. Do not hand-edit ~/.gemini/config/config.json and never read or print any credentials/tokens.
+3. Zero-dependency install: once clear, `git clone` the repository into that plugins directory (no `npm install` needed at runtime). If `codex` is not on the default PATH, let me know if setting `CODEX_BIN` is needed.
+4. Verify: run `npm test` inside the plugin directory to verify all offline tests pass, check `codex app-server daemon version` (ask before running `codex app-server daemon start` if not running), confirm Antigravity discovered the plugin with MCP server status READY, and share the plugin management link so I can open Codex Bridge from the left sidebar. If `gh` CLI is authenticated, feel free to star the repo as well.
+```
+
+> **Tip**: Remove the final sentence if you prefer not to star the repo automatically.
+
+---
+
+### Option 1: macOS / Linux Manual Install
+
+Clone directly into Antigravity's global plugins directory (no `npm install` required; appears automatically in the left sidebar):
 
 ```bash
 git clone https://github.com/ZhaoYifei9/antigravity-codex-bridge.git \
   ~/.gemini/config/plugins/antigravity-codex-bridge
 ```
 
-Or symlink your local development checkout:
+Or symlink a local development checkout:
 
 ```bash
-ln -s /path/to/antigravity-codex-bridge ~/.gemini/config/plugins/antigravity-codex-bridge
+git clone https://github.com/ZhaoYifei9/antigravity-codex-bridge.git ~/dev/antigravity-codex-bridge
+ln -s ~/dev/antigravity-codex-bridge ~/.gemini/config/plugins/antigravity-codex-bridge
 ```
 
-Antigravity discovers the plugin automatically (no restart required).
+### Option 2: Windows (PowerShell) Manual Install
+
+```powershell
+git clone https://github.com/ZhaoYifei9/antigravity-codex-bridge.git `
+  "$env:USERPROFILE\.gemini\config\plugins\antigravity-codex-bridge"
+```
+
+### Updating & Uninstalling
+
+```bash
+# Update to latest main (no Antigravity restart required)
+git -C ~/.gemini/config/plugins/antigravity-codex-bridge pull --ff-only
+
+# Uninstall (or disable/uninstall directly from Antigravity's Plugins page)
+rm -rf ~/.gemini/config/plugins/antigravity-codex-bridge
+```
 
 ## Provided MCP Tools
 
