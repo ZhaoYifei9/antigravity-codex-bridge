@@ -2,6 +2,12 @@
   "name": "antigravity-codex-bridge",
   "displayName": "Codex Bridge",
   "version": "1.0.0",
+  "author": {
+    "name": "ZhaoYifei9",
+    "url": "https://github.com/ZhaoYifei9"
+  },
+  "homepage": "https://github.com/ZhaoYifei9/antigravity-codex-bridge",
+  "repository": "https://github.com/ZhaoYifei9/antigravity-codex-bridge",
   "description": "Unified Antigravity plugin for OpenAI Codex over the official app-server protocol: shared local daemon & stdio modes, Git worktree threads, mid-turn steering, interactive approvals, code review, and a built-in Control Center sidebar UI.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

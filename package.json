@@ -4,6 +4,11 @@
   "description": "Unified Antigravity plugin bridging the official Codex App-Server protocol (shared daemon & stdio) with MCP tools, Git worktree threads, approvals, and an interactive Control Center UI.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://github.com/ZhaoYifei9/antigravity-codex-bridge",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ZhaoYifei9/antigravity-codex-bridge.git"
+  },
   "engines": {
     "node": ">=20.0.0"
   },

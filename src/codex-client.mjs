@@ -11,6 +11,17 @@ import {
 } from "./transport.mjs";
 
 const execFileAsync = promisify(execFile);
+const TERMINAL_TURN_STATUSES = new Set(["completed", "interrupted", "failed"]);
+
+export function approvalThreadId(params) {
+  return params?.threadId || params?.conversationId || null;
+}
+
+function disconnectedError() {
+  return Object.assign(new Error("Connection to Codex app-server closed"), {
+    code: "CODEX_BRIDGE_DISCONNECTED",
+  });
+}
 
 export function resolveCodexHome() {
   return process.env.CODEX_HOME
@@ -162,11 +173,14 @@ export class CodexAppServerClient extends EventEmitter {
     this.serverInfo = null;
     this.activeMode = null;
 
+    this.enableRawRpc = options.enableRawRpc ?? process.env.CODEX_BRIDGE_ENABLE_RAW_RPC === "1";
+    this.connectionEpoch = 0;
+    this.approvalIdEpochs = new Map(); // remember reused IDs so stale unversioned replies cannot apply
     this.nextId = 1;
     this.pendingRpc = new Map(); // id -> { resolve, reject, timer }
-    this.pendingApprovals = new Map(); // String(id) -> { id, method, params, receivedAt }
+    this.pendingApprovals = new Map(); // String(id) -> { id, method, params, receivedAt, epoch }
     this.threads = new Map(); // threadId -> live state
-    this.waiters = new Set(); // { threadId, turnId, predicate, resolve, timer }
+    this.waiters = new Set(); // { snapshot, resolve, timer }
     this.operationLedger = new Map(); // operationId -> receipt
   }
 
@@ -207,8 +221,7 @@ export class CodexAppServerClient extends EventEmitter {
         activeTurnId: null,
         lastTurnId: null,
         status: "idle",
-        lastTurnStatus: null,
-        lastError: null,
+        turns: new Map(), // turnId -> { status, error }
         agentTextByTurn: new Map(),
         itemsByTurn: new Map(),
         diffByTurn: new Map(),
@@ -237,13 +250,14 @@ export class CodexAppServerClient extends EventEmitter {
   _notifyWaiters() {
     for (const w of Array.from(this.waiters)) {
       try {
-        if (w.predicate()) {
+        const snapshot = w.snapshot();
+        if (snapshot.status !== "inProgress") {
           clearTimeout(w.timer);
           this.waiters.delete(w);
-          w.resolve();
+          w.resolve(snapshot);
         }
       } catch {
-        // ignore predicate error
+        // Do not let an invalid snapshot prevent other waiters from waking.
       }
     }
   }
@@ -348,50 +362,74 @@ export class CodexAppServerClient extends EventEmitter {
     await this._attachAndInitialize(transport);
   }
 
-  _resetTransport() {
-    if (this.transport) {
-      this.transport.removeAllListeners();
-      this.transport.close();
-      this.transport = null;
-    }
+  _invalidateConnection() {
+    this.connectionEpoch++;
     this.initialized = false;
+    this.pendingApprovals.clear();
+    for (const p of this.pendingRpc.values()) {
+      clearTimeout(p.timer);
+      p.reject(disconnectedError());
+    }
+    this.pendingRpc.clear();
+    for (const st of this.threads.values()) {
+      if (st.activeTurnId) {
+        st.activeTurnId = null;
+        st.status = "disconnected";
+      }
+      for (const turn of st.turns.values()) {
+        if (turn.status === "inProgress") turn.status = "disconnected";
+      }
+    }
+    this._notifyWaiters();
+  }
+
+  _resetTransport() {
+    const transport = this.transport;
+    this.transport = null;
+    this._invalidateConnection();
+    transport?.close();
   }
 
   async _attachAndInitialize(transport) {
     this.transport = transport;
-    transport.on("message", (raw) => this._handleWireMessage(raw));
-    transport.on("error", (err) => {
-      process.stderr.write(`[codex-bridge] transport error: ${err.message}\n`);
+    transport.on("message", (raw) => {
+      if (this.transport === transport) this._handleWireMessage(raw);
     });
-    transport.on("close", () => {
-      this.initialized = false;
-      this.transport = null;
-      for (const [id, p] of this.pendingRpc.entries()) {
-        clearTimeout(p.timer);
-        p.reject(new Error("Connection to Codex app-server closed"));
-        this.pendingRpc.delete(id);
+    transport.on("error", (err) => {
+      if (this.transport === transport) {
+        process.stderr.write(`[codex-bridge] transport error: ${err.message}\n`);
       }
-      this._notifyWaiters();
+    });
+    transport.once("close", () => {
+      if (this.transport !== transport) return;
+      this.transport = null;
+      this._invalidateConnection();
     });
 
-    const initRes = await this._rawRequest(
-      "initialize",
-      {
-        clientInfo: {
-          name: "antigravity-codex-bridge",
-          title: "Antigravity Codex Bridge",
-          version: "1.0.0",
+    try {
+      const initRes = await this._rawRequest(
+        "initialize",
+        {
+          clientInfo: {
+            name: "antigravity-codex-bridge",
+            title: "Antigravity Codex Bridge",
+            version: "1.0.0",
+          },
+          capabilities: {
+            experimentalApi: true,
+            requestAttestation: false,
+          },
         },
-        capabilities: {
-          experimentalApi: true,
-          requestAttestation: false,
-        },
-      },
-      15000
-    );
-    this.serverInfo = initRes;
-    this._rawNotify("initialized", {});
-    this.initialized = true;
+        15000
+      );
+      if (this.transport !== transport || !transport.connected) throw disconnectedError();
+      this.serverInfo = initRes;
+      this._rawNotify("initialized", {});
+      this.initialized = true;
+    } catch (err) {
+      if (this.transport === transport) this._resetTransport();
+      throw err;
+    }
   }
 
   _rawNotify(method, params) {
@@ -403,7 +441,7 @@ export class CodexAppServerClient extends EventEmitter {
 
   _rawRequest(method, params, timeoutMs = this.requestTimeoutMs) {
     if (!this.transport || !this.transport.connected) {
-      return Promise.reject(new Error("Not connected to Codex app-server"));
+      return Promise.reject(disconnectedError());
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -430,20 +468,21 @@ export class CodexAppServerClient extends EventEmitter {
     return this._rawRequest(method, params, timeoutMs);
   }
 
-  respondServerRequest(requestId, result) {
+  respondServerRequest(requestId, result, epoch) {
     const key = String(requestId);
     const entry = this.pendingApprovals.get(key);
-    if (!entry) {
+    if (!entry || entry.epoch !== this.connectionEpoch || (epoch !== undefined && epoch !== entry.epoch)) {
       throw new Error(
-        `No pending server request with id '${key}'. Call codex_respond_approval with action="list" to inspect pending requests.`
+        `No current pending server request with id '${key}' for this connection. Call codex_respond_approval with action="list" to inspect pending requests.`
       );
     }
-    if (!this.transport || !this.transport.connected) {
-      throw new Error("Not connected to Codex app-server");
+    if (entry.requiresEpoch && epoch === undefined) {
+      throw new Error(`Request ID '${key}' was reused after reconnecting. List pending requests and provide its current epoch.`);
     }
+    if (!this.initialized || !this.transport?.connected) throw disconnectedError();
     this.transport.send(JSON.stringify({ id: entry.id, result }));
     this.pendingApprovals.delete(key);
-    const tid = entry.params?.threadId;
+    const tid = approvalThreadId(entry.params);
     if (tid) {
       this._pushEvent(tid, {
         type: "approval_responded",
@@ -458,7 +497,9 @@ export class CodexAppServerClient extends EventEmitter {
   getPendingApprovals(threadId = null) {
     const list = [];
     for (const entry of this.pendingApprovals.values()) {
-      if (threadId && entry.params?.threadId && entry.params.threadId !== threadId) {
+      if (entry.epoch !== this.connectionEpoch) continue;
+      const tid = approvalThreadId(entry.params);
+      if (threadId && tid && tid !== threadId) {
         continue;
       }
       list.push(entry);
@@ -497,14 +538,18 @@ export class CodexAppServerClient extends EventEmitter {
     // 2. Server-initiated request (approvals / user input / permissions)
     if (msg.id !== undefined && msg.method) {
       const key = String(msg.id);
+      const firstEpoch = this.approvalIdEpochs.get(key);
+      if (firstEpoch === undefined) this.approvalIdEpochs.set(key, this.connectionEpoch);
       const entry = {
         id: msg.id,
         method: msg.method,
         params: msg.params || {},
         receivedAt: new Date().toISOString(),
+        epoch: this.connectionEpoch,
+        ...(firstEpoch !== undefined && firstEpoch !== this.connectionEpoch && { requiresEpoch: true }),
       };
       this.pendingApprovals.set(key, entry);
-      const tid = msg.params?.threadId;
+      const tid = approvalThreadId(msg.params);
       if (tid) {
         this._pushEvent(tid, {
           type: "approval_requested",
@@ -556,18 +601,7 @@ export class CodexAppServerClient extends EventEmitter {
 
       case "turn/started": {
         if (threadId && params.turn?.id) {
-          const st = this._getThreadState(threadId);
-          st.activeTurnId = params.turn.id;
-          st.lastTurnId = params.turn.id;
-          st.status = "active";
-          st.lastTurnStatus = "inProgress";
-          st.lastError = null;
-          if (!st.agentTextByTurn.has(params.turn.id)) {
-            st.agentTextByTurn.set(params.turn.id, "");
-          }
-          if (!st.itemsByTurn.has(params.turn.id)) {
-            st.itemsByTurn.set(params.turn.id, []);
-          }
+          this.recordTurn(threadId, params.turn, { fromNotification: true });
           this._pushEvent(threadId, { type: method, turnId: params.turn.id });
           this._notifyWaiters();
         }
@@ -575,27 +609,12 @@ export class CodexAppServerClient extends EventEmitter {
       }
 
       case "turn/completed": {
-        if (threadId && params.turn) {
-          const st = this._getThreadState(threadId);
+        if (threadId && params.turn?.id) {
           const turnId = params.turn.id;
-          if (st.activeTurnId === turnId) {
-            st.activeTurnId = null;
-          }
-          st.lastTurnId = turnId;
-          st.lastTurnStatus = params.turn.status || "completed";
-          st.lastError = params.turn.error || null;
-          st.status = "idle";
-          if (Array.isArray(params.turn.items) && params.turn.items.length > 0) {
-            const summaries = params.turn.items.map(summarizeItem).filter(Boolean);
-            st.itemsByTurn.set(turnId, summaries);
-            const agentMsgs = summaries
-              .filter((x) => x.type === "agentMessage" && x.text)
-              .map((x) => x.text)
-              .join("\n\n");
-            if (agentMsgs) {
-              st.agentTextByTurn.set(turnId, agentMsgs);
-            }
-          }
+          this.recordTurn(threadId, {
+            ...params.turn,
+            status: params.turn.status || "completed",
+          }, { fromNotification: true });
           this._pushEvent(threadId, {
             type: method,
             turnId,
@@ -691,7 +710,9 @@ export class CodexAppServerClient extends EventEmitter {
       case "error": {
         if (threadId) {
           const st = this._getThreadState(threadId);
-          st.lastError = params.error || params;
+          const turnId = params.turnId || st.activeTurnId;
+          const turn = st.turns.get(turnId);
+          if (turn && turn.status === "inProgress") turn.error = params.error || params;
           this._pushEvent(threadId, { type: method, error: params.error || params });
           this._notifyWaiters();
         }
@@ -703,39 +724,58 @@ export class CodexAppServerClient extends EventEmitter {
     }
   }
 
-  waitForTurn(threadId, turnId, timeoutMs = 120000) {
-    const isDone = () => {
-      if (!this.transport || !this.transport.connected) return true;
-      const approvals = this.getPendingApprovals(threadId);
-      if (approvals.length > 0) return true;
-      const st = this.threads.get(threadId);
-      if (!st) return false;
-      if (
-        st.lastTurnId === turnId &&
-        st.activeTurnId !== turnId &&
-        st.lastTurnStatus &&
-        st.lastTurnStatus !== "inProgress"
-      ) {
-        return true;
-      }
-      return false;
-    };
+  recordTurn(threadId, turn, { fromNotification = false } = {}) {
+    if (!turn?.id) return;
+    const st = this._getThreadState(threadId);
+    const prior = st.turns.get(turn.id);
+    const status = turn.status || "inProgress";
+    // Notifications may precede the RPC response. Never replace a terminal
+    // state with a start event, or a completion notification with a reply.
+    if (TERMINAL_TURN_STATUSES.has(prior?.status) &&
+        (!fromNotification || !TERMINAL_TURN_STATUSES.has(status))) return;
+    if (prior && status === "inProgress" && !fromNotification) return;
 
-    if (isDone() || timeoutMs <= 0) {
-      return Promise.resolve();
+    const effectiveStatus = status === "inProgress" && !this.transport?.connected
+      ? "disconnected"
+      : status;
+    st.turns.set(turn.id, {
+      status: effectiveStatus,
+      error: turn.error ?? (effectiveStatus === "completed" ? null : prior?.error ?? null),
+    });
+    if (TERMINAL_TURN_STATUSES.has(effectiveStatus) && Array.isArray(turn.items) && turn.items.length) {
+      const summaries = turn.items.map(summarizeItem).filter(Boolean);
+      st.itemsByTurn.set(turn.id, summaries);
+      const text = summaries.filter((item) => item.type === "agentMessage" && item.text)
+        .map((item) => item.text).join("\n\n");
+      if (text) st.agentTextByTurn.set(turn.id, text);
+    }
+    if (effectiveStatus === "inProgress") {
+      st.activeTurnId = turn.id;
+      st.lastTurnId = turn.id;
+      st.status = "active";
+    } else if (st.activeTurnId === turn.id ||
+               (!st.activeTurnId && (!prior || st.lastTurnId === turn.id))) {
+      st.activeTurnId = null;
+      st.lastTurnId = turn.id;
+      st.status = effectiveStatus === "disconnected" ? "disconnected" : "idle";
+    }
+    if (!fromNotification) this._notifyWaiters();
+  }
+
+  waitForTurn(threadId, turnId, timeoutMs = 120000) {
+    const snapshot = () => this.getTurnSnapshot(threadId, turnId);
+    const initial = snapshot();
+    if (initial.status !== "inProgress" || timeoutMs <= 0) {
+      return Promise.resolve(initial);
     }
 
     return new Promise((resolve) => {
-      const entry = {
-        threadId,
-        turnId,
-        predicate: isDone,
-        resolve,
-        timer: null,
-      };
+      const entry = { snapshot, resolve, timer: null };
       entry.timer = setTimeout(() => {
         this.waiters.delete(entry);
-        resolve();
+        const current = snapshot();
+        // A timeout is local to this call; the underlying turn is still live.
+        resolve(current.status === "inProgress" ? { ...current, status: "timeout" } : current);
       }, timeoutMs);
       this.waiters.add(entry);
     });
@@ -761,20 +801,21 @@ export class CodexAppServerClient extends EventEmitter {
 
   getTurnSnapshot(threadId, turnId = null) {
     const st = this.threads.get(threadId);
-    const approvals = this.getPendingApprovals(threadId);
     const effectiveTurnId = turnId || st?.activeTurnId || st?.lastTurnId || null;
+    const turn = st?.turns.get(effectiveTurnId);
+    const approvals = this.getPendingApprovals(threadId).filter(
+      (entry) => !effectiveTurnId || !entry.params?.turnId || entry.params.turnId === effectiveTurnId
+    );
 
-    let status = "unknown";
-    if (approvals.length > 0) {
+    let status;
+    if (TERMINAL_TURN_STATUSES.has(turn?.status)) {
+      status = turn.status;
+    } else if (!this.transport?.connected || turn?.status === "disconnected") {
+      status = "disconnected";
+    } else if (approvals.length > 0) {
       status = "waiting_approval";
-    } else if (st) {
-      if (effectiveTurnId && st.activeTurnId === effectiveTurnId) {
-        status = "inProgress";
-      } else if (effectiveTurnId && st.lastTurnId === effectiveTurnId) {
-        status = st.lastTurnStatus || "completed";
-      } else {
-        status = st.status || "idle";
-      }
+    } else {
+      status = turn?.status ?? (effectiveTurnId ? "inProgress" : st?.status || "unknown");
     }
 
     const text = effectiveTurnId
@@ -794,7 +835,7 @@ export class CodexAppServerClient extends EventEmitter {
       threadId,
       turnId: effectiveTurnId,
       status,
-      error: st?.lastError || null,
+      error: turn?.error ?? null,
       assistantText: text,
       items,
       plan,
@@ -806,11 +847,6 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   close() {
-    for (const w of Array.from(this.waiters)) {
-      clearTimeout(w.timer);
-      this.waiters.delete(w);
-      w.resolve();
-    }
     this._resetTransport();
   }
 }

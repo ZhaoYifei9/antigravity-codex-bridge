@@ -18,8 +18,10 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - name: Install UI build dependencies
-        run: npm install
+        run: npm ci
       - name: Build single-file MCP App UI
         run: npm run build:ui
+      - name: Verify committed UI bundle is up to date
+        run: git diff --exit-code ui/dist/app.html
       - name: Run test suite
         run: npm test

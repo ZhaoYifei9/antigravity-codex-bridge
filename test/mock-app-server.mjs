@@ -222,6 +222,7 @@ export class MockCodexAppServer {
         });
 
       case "thread/start": {
+        if (this.failThreadStart) return fail(-32000, "Mock thread start failure");
         const tid = `thr_${this.threadCounter++}`;
         const thread = {
           id: tid,
@@ -250,6 +251,7 @@ export class MockCodexAppServer {
       }
 
       case "thread/name/set": {
+        if (this.failThreadName) return fail(-32000, "Mock thread name failure");
         const t = this.threads.get(params.threadId);
         if (!t) return fail(-32004, "Thread not found");
         t.name = params.name;
@@ -363,6 +365,21 @@ export class MockCodexAppServer {
         };
         t.turns.push(turn);
         this.activeTurns.set(t.id, { turnId, socket, turn, steered: [] });
+
+        if (text === "__COMPLETE_BEFORE_RESPONSE__" || text === "__FAIL_BEFORE_RESPONSE__") {
+          const success = text === "__COMPLETE_BEFORE_RESPONSE__";
+          turn.status = success ? "completed" : "failed";
+          if (success) {
+            turn.items.push({ type: "agentMessage", id: `a_${turnId}`, text: "Already complete" });
+          } else {
+            turn.error = { message: "Mock turn failed" };
+          }
+          this._send(socket, { method: "turn/completed", params: { threadId: t.id, turn } });
+          // Stale start response arrives after the completion notification.
+          reply({ turn: { id: turnId, status: "inProgress", items: [], error: null } });
+          this.activeTurns.delete(t.id);
+          return;
+        }
 
         reply({ turn });
 

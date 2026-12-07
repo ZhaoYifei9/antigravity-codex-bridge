@@ -25,11 +25,14 @@ const I18N = {
     interrupt: "Interrupt",
     archive: "Archive",
     unarchive: "Unarchive",
+    openDesktop: "Open in Desktop",
     noThreads: "No Codex threads found.",
     noApprovals: "No pending approval requests.",
     approve: "Approve",
     approveSession: "Approve for Session",
     decline: "Decline",
+    submitAnswers: "Submit answers",
+    unsupportedRequest: "Read only. The Control Center cannot respond to this request type.",
     quotaTitle: "Account Rate Limits",
     quotaUnavailable: "Rate limit data unavailable.",
     remaining: "remaining",
@@ -66,11 +69,14 @@ const I18N = {
     interrupt: "打断",
     archive: "归档",
     unarchive: "取消归档",
+    openDesktop: "在桌面端打开",
     noThreads: "暂无 Codex 会话。",
     noApprovals: "当前没有待审批请求。",
     approve: "批准",
     approveSession: "本会话自动批准",
     decline: "拒绝",
+    submitAnswers: "提交回答",
+    unsupportedRequest: "仅供查看。控制台不支持回复此类型的请求。",
     quotaTitle: "账号实时额度",
     quotaUnavailable: "暂未获取到账号额度数据。",
     remaining: "剩余",
@@ -229,12 +235,12 @@ async function runThreadAction(action, threadId) {
   }
 }
 
-async function respondApproval(requestId, decision) {
+async function respondApproval(requestId, epoch, response) {
   state.busy = true;
   render();
   try {
-    await callAppTool("codex_ui_respond_approval", { requestId, decision });
-    setToast(`${decision}: ${t("actionDone")}`, "ok");
+    await callAppTool("codex_ui_respond_approval", { requestId, epoch, ...response });
+    setToast(t("actionDone"), "ok");
     await refresh();
   } catch (err) {
     setToast(err.message, "error");
@@ -415,6 +421,7 @@ function renderThreadsTab() {
           </div>
           <div class="card-actions">
             <button class="btn sm" data-inspect="${esc(th.id)}">${esc(isInspected ? t("hide") : t("inspect"))}</button>
+            ${th.cwd ? `<button class="btn sm" data-thread-action="openDesktop" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("openDesktop"))}</button>` : ""}
             <button class="btn sm" data-thread-action="compact" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("compact"))}</button>
             ${isRunning ? `<button class="btn sm danger" data-thread-action="interrupt" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("interrupt"))}</button>` : ""}
             <button class="btn sm" data-thread-action="${th.archived ? "unarchive" : "archive"}" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(th.archived ? t("unarchive") : t("archive"))}</button>
@@ -427,6 +434,57 @@ function renderThreadsTab() {
   return `${toolbar}<div class="grid">${cards}</div>`;
 }
 
+const DECISION_REQUESTS = new Set([
+  "item/commandExecution/requestApproval",
+  "item/fileChange/requestApproval",
+  "execCommandApproval",
+  "applyPatchApproval",
+]);
+
+function renderApprovalControls(req, index) {
+  const p = req.params || {};
+  const requestAttrs = `data-request-id="${esc(req.id)}" data-epoch="${esc(req.epoch)}"`;
+  const disabled = state.busy ? "disabled" : "";
+  if (DECISION_REQUESTS.has(req.method)) {
+    const button = (decision, label, kind = "") => {
+      const unavailable =
+        (Array.isArray(p.availableDecisions) && !p.availableDecisions.includes(decision)) ||
+        (p.kind === "humanCommand" && decision === "acceptForSession");
+      return `<button class="btn sm ${kind}" ${requestAttrs} data-decision="${decision}" ${unavailable ? "disabled" : disabled}>${esc(t(label))}</button>`;
+    };
+    return `<div class="card-actions">
+      ${button("accept", "approve", "ok")}
+      ${button("acceptForSession", "approveSession")}
+      ${button("decline", "decline", "danger")}
+    </div>`;
+  }
+
+  if (req.method === "item/tool/requestUserInput" && Array.isArray(p.questions) && p.questions.length) {
+    const fields = p.questions.map((question, i) => {
+      const id = `approval-${index}-question-${i}`;
+      const options = Array.isArray(question.options) ? question.options : [];
+      const label = esc(question.question || question.header || question.id);
+      return `<div class="field">
+        <label for="${id}">${label}</label>
+        <input class="input" id="${id}" name="${esc(question.id)}"
+          type="${question.isSecret ? "password" : "text"}" autocomplete="off" required
+          ${!question.isSecret && options.length ? `list="${id}-options"` : ""} ${disabled} />
+        ${!question.isSecret && options.length ? `<datalist id="${id}-options">
+          ${options.map((option) => `<option value="${esc(option.label)}" label="${esc(option.description)}"></option>`).join("")}
+        </datalist>` : ""}
+      </div>`;
+    }).join("");
+    return `<form class="form-grid" data-answer-form ${requestAttrs}>
+      ${fields}
+      <div class="card-actions">
+        <button class="btn sm ok" type="submit" ${disabled}>${esc(t("submitAnswers"))}</button>
+      </div>
+    </form>`;
+  }
+
+  return `<div class="brand-sub">${esc(t("unsupportedRequest"))}</div>`;
+}
+
 function renderApprovalsTab() {
   const approvals = state.data?.pendingApprovals || [];
   if (approvals.length === 0) {
@@ -434,12 +492,14 @@ function renderApprovalsTab() {
   }
 
   return `<div class="grid">${approvals
-    .map((req) => {
+    .map((req, index) => {
       const p = req.params || {};
-      const detail =
-        p.command ||
-        p.reason ||
-        JSON.stringify(p, null, 2);
+      const threadId = p.threadId || p.conversationId;
+      const detail = DECISION_REQUESTS.has(req.method)
+        ? (p.command || JSON.stringify(p, null, 2))
+        : req.method === "item/tool/requestUserInput" && Array.isArray(p.questions) && p.questions.length
+          ? null
+          : JSON.stringify(p, null, 2);
       return `
         <div class="card">
           <div class="card-head">
@@ -447,17 +507,13 @@ function renderApprovalsTab() {
               <div class="card-title">${esc(req.method)}</div>
               <div class="card-meta">
                 <span class="mono">id: ${esc(req.id)}</span>
-                ${p.threadId ? `<span class="mono">· thread: ${esc(p.threadId)}</span>` : ""}
+                ${threadId ? `<span class="mono">· thread: ${esc(threadId)}</span>` : ""}
               </div>
             </div>
             <span class="pill warn">Pending</span>
           </div>
-          <pre class="pre">${esc(detail)}</pre>
-          <div class="card-actions">
-            <button class="btn sm ok" data-approve="${esc(req.id)}" data-decision="accept" ${state.busy ? "disabled" : ""}>${esc(t("approve"))}</button>
-            <button class="btn sm" data-approve="${esc(req.id)}" data-decision="acceptForSession" ${state.busy ? "disabled" : ""}>${esc(t("approveSession"))}</button>
-            <button class="btn sm danger" data-approve="${esc(req.id)}" data-decision="decline" ${state.busy ? "disabled" : ""}>${esc(t("decline"))}</button>
-          </div>
+          ${detail !== null ? `<pre class="pre">${esc(detail)}</pre>` : ""}
+          ${renderApprovalControls(req, index)}
         </div>`;
     })
     .join("")}</div>`;
@@ -630,12 +686,18 @@ function bindEvents(root) {
     });
   });
 
-  root.querySelectorAll("[data-approve]").forEach((btn) => {
+  const approvalEpoch = (el) => el.dataset.epoch === "" ? undefined : Number(el.dataset.epoch);
+  root.querySelectorAll("[data-decision]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      respondApproval(
-        btn.getAttribute("data-approve"),
-        btn.getAttribute("data-decision")
-      );
+      respondApproval(btn.dataset.requestId, approvalEpoch(btn), { decision: btn.dataset.decision });
+    });
+  });
+
+  root.querySelectorAll("[data-answer-form]").forEach((form) => {
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const answers = Object.fromEntries(new FormData(form));
+      respondApproval(form.dataset.requestId, approvalEpoch(form), { answers });
     });
   });
 

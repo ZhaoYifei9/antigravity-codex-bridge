@@ -35,7 +35,7 @@ export async function createGitWorktree({
   }
 
   const topLevel = await git(resolvedRepo, ["rev-parse", "--show-toplevel"]);
-  const resolvedCommit = await git(topLevel, ["rev-parse", "--verify", `${ref}^{commit}`]);
+  const resolvedCommit = await git(topLevel, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
 
   const slug = crypto.randomBytes(4).toString("hex");
   const repoName = path.basename(topLevel);

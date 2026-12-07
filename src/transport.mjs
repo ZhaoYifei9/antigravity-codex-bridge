@@ -46,7 +46,9 @@ export class StreamWebSocket extends EventEmitter {
         fail(new Error(`WebSocket handshake timed out after ${timeoutMs}ms`));
       }, timeoutMs);
 
+      this._failHandshake = fail;
       this._readable.on("data", (chunk) => {
+        if (this.closed) return;
         this._buffer = Buffer.concat([this._buffer, chunk]);
         if (!this._handshakeDone) {
           const headerEnd = this._buffer.indexOf("\r\n\r\n");
@@ -92,23 +94,13 @@ export class StreamWebSocket extends EventEmitter {
         }
       });
 
-      this._readable.on("error", (err) => {
-        if (!settled) fail(err);
-        else this.emit("error", err);
-      });
-
-      this._readable.on("close", () => {
-        clearTimeout(timer);
-        const wasConnected = this.connected;
-        this.connected = false;
-        this.closed = true;
-        if (!settled) {
-          settled = true;
-          reject(new Error("Stream closed during WebSocket handshake"));
-        } else if (wasConnected) {
-          this.emit("close");
-        }
-      });
+      this._readable.on("error", (err) => this.handleStreamError(err));
+      if (this._writable !== this._readable) {
+        this._writable.on("error", (err) => this.handleStreamError(err));
+      }
+      this._readable.on("close", () =>
+        this.handleStreamError(new Error("Stream closed during WebSocket handshake"), { silent: true })
+      );
 
       const req = [
         "GET / HTTP/1.1",
@@ -127,6 +119,16 @@ export class StreamWebSocket extends EventEmitter {
         fail(err);
       }
     });
+  }
+
+  handleStreamError(err, { silent = false } = {}) {
+    if (this.closed) return;
+    if (!this._handshakeDone) {
+      this._failHandshake?.(err);
+      return;
+    }
+    if (!silent && this.listenerCount("error")) this.emit("error", err);
+    this.close();
   }
 
   _drainFrames() {
@@ -317,9 +319,9 @@ export async function connectProxyTransport({ codexBin, socketPath, env }, timeo
     }
   });
 
-  child.on("error", (err) => ws.emit("error", err));
-  child.on("exit", () => {
-    if (!ws.closed) ws.close();
+  child.on("error", (err) => ws.handleStreamError(err));
+  child.on("close", (code, signal) => {
+    ws.handleStreamError(new Error(`Codex proxy exited (${signal ?? code})`), { silent: true });
   });
 
   try {
@@ -356,8 +358,19 @@ export class StdioJsonlTransport extends EventEmitter {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    this.connected = true;
+    const spawned = new Promise((resolve, reject) => {
+      this.child.once("spawn", resolve);
+      this.child.once("error", reject);
+    });
+    const onError = (err) => {
+      if (this.closed) return;
+      if (this.listenerCount("error")) this.emit("error", err);
+      this.close();
+    };
+    this.child.on("error", onError);
+    this.child.stdin.on("error", onError);
     this.rl = readline.createInterface({ input: this.child.stdout, crlfDelay: Infinity });
+    this.rl.on("error", onError);
     this.rl.on("line", (line) => {
       const trimmed = line.trim();
       if (trimmed) this.emit("message", trimmed);
@@ -367,22 +380,11 @@ export class StdioJsonlTransport extends EventEmitter {
       process.stderr.write(`[codex-stdio] ${d.toString("utf8")}`);
     });
 
-    this.child.on("error", (err) => {
-      this.connected = false;
-      this.emit("error", err);
-    });
+    this.child.on("close", () => this.close());
 
-    this.child.on("exit", () => {
-      const wasConnected = this.connected;
-      this.connected = false;
-      this.closed = true;
-      if (this.rl) {
-        this.rl.close();
-        this.rl = null;
-      }
-      if (wasConnected) this.emit("close");
-    });
-
+    await spawned;
+    if (this.closed) throw new Error("Codex stdio process closed during startup");
+    this.connected = true;
     return this;
   }
 
@@ -406,7 +408,7 @@ export class StdioJsonlTransport extends EventEmitter {
       try {
         this.child.stdin.end();
       } catch {}
-      if (!this.child.killed) {
+      if (this.child.pid && !this.child.killed && this.child.exitCode === null && this.child.signalCode === null) {
         this.child.kill();
       }
     }

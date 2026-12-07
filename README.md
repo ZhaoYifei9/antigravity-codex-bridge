@@ -11,7 +11,7 @@ A unified, zero-runtime-dependency **Antigravity Plugin** (MCP Server + MCP App 
 Unlike single-mode wrappers, **Antigravity Codex Bridge** combines:
 - **Shared Local Daemon Control (`daemon` mode, default)** — Connects directly over RFC 6455 WebSocket to `$CODEX_HOME/app-server-control/app-server-control.sock` (or `codex app-server proxy` on Windows) and auto-starts `codex app-server daemon start` if needed. Threads stay 100% live and synced with Codex CLI (`codex agents`, `codex --remote`) and the Codex Desktop app.
 - **Optional Isolated Subprocess (`stdio` mode)** — Set `CODEX_BRIDGE_MODE=stdio` (or `CODEX_BRIDGE_STDIO_FALLBACK=1`) to run an isolated `codex app-server --listen stdio://` child process.
-- **Full Thread, Worktree, Turn & Approval Control** — Git worktree thread launching, non-resuming paginated reads, mid-turn steering (`turn/steer`), interruption (`turn/interrupt`), code review (`review/start`), multimodal `localImages`, JSON Schema `outputSchema`, `fork` / `compact` / `revert` / `archive`, bidirectional approval handling, and a raw `codex_rpc` escape hatch.
+- **Full Thread, Worktree, Turn & Approval Control** — Git worktree thread launching, non-resuming paginated reads, mid-turn steering (`turn/steer`), interruption (`turn/interrupt`), code review (`review/start`), multimodal `localImages`, JSON Schema `outputSchema`, `fork` / `compact` / `revert` / `archive`, bidirectional approval handling, and an opt-in raw `codex_rpc` escape hatch.
 - **Built-in Antigravity MCP App Control Center** — Available from both the **Left Sidebar** (`global`) and **Side Pane** (`aux_pane`): live thread list & turn inspector, one-click approval queue, bidirectional `~/.codex/config.toml` model & reasoning-effort settings, and live account quota bars — powered by `visibility: ["app"]` tools that consume zero model context.
 
 ## Prerequisites
@@ -25,7 +25,7 @@ Unlike single-mode wrappers, **Antigravity Codex Bridge** combines:
 Clone directly into Antigravity's global plugins directory:
 
 ```bash
-git clone https://github.com/<your-org>/antigravity-codex-bridge.git \
+git clone https://github.com/ZhaoYifei9/antigravity-codex-bridge.git \
   ~/.gemini/config/plugins/antigravity-codex-bridge
 ```
 
@@ -46,8 +46,9 @@ Antigravity discovers the plugin automatically (no restart required).
 | `codex_list_models` | List available Codex models and supported reasoning efforts |
 | `codex_list_threads` | List shared threads (`loadedOnly`, `cwd`, `searchTerm`, `parentThreadId`, `archived`, pagination) |
 | `codex_read_thread` | Read thread metadata, summary turns, paginated turns, or items without resuming |
-| `codex_start_thread` | Create a new thread on the shared daemon |
-| `codex_create_worktree_thread` | Create a locked Git worktree at a commit/branch and start a Codex thread inside it |
+| `codex_open_project` | Open an existing local directory in Codex Desktop by passing `path` |
+| `codex_start_thread` | Create a new thread on the shared daemon, optionally opening the project with `openInDesktop: true` |
+| `codex_create_worktree_thread` | Create a locked Git worktree at a commit/branch and start a Codex thread inside it. Set `openInDesktop: true` to open the worktree in Codex Desktop |
 | `codex_resume_thread` | Attach to an existing shared thread on the daemon |
 | `codex_send_turn` | Run a prompt (`localImages`, `outputSchema`, `effort`, sync wait or async background + MCP progress) |
 | `codex_poll_thread` | Inspect live turn output, items, plan, diff, context usage warning (`>=80%`), and pending approvals |
@@ -56,9 +57,13 @@ Antigravity discovers the plugin automatically (no restart required).
 | `codex_review` | Run structured code review (`uncommittedChanges`, `baseBranch`, `commit`, or `custom`) |
 | `codex_manage_thread` | Lifecycle operations: `fork`, `compact`, `rename`, `archive`, `unarchive`, `revert`, `delete` |
 | `codex_respond_approval` | List or respond to pending command, file-change, permissions, or `tool/requestUserInput` requests |
-| `codex_rpc` | Escape hatch to invoke any official `codex app-server` JSON-RPC method directly |
+| `codex_rpc` | Invoke a `codex app-server` JSON-RPC method directly (disabled by default) |
 
 *(Plus 4 app-only tools hidden from model context via `visibility: ["app"]`: `codex_ui_overview`, `codex_ui_update_config`, `codex_ui_thread_action`, `codex_ui_respond_approval`.)*
+
+The Control Center's **Open in Desktop** button opens the directory from the thread's `cwd`. Desktop opening uses the local Codex CLI (`codex app <path>`) and does not create an extra thread.
+
+For approvals, pass the listed `requestId` and `epoch` to `codex_respond_approval`. Command and file requests take a `decision`, user-input requests take `answers`, and other methods require an explicit `rawResult`. Pending approvals are invalidated on disconnect. A turn wait returning `timeout` does not interrupt the turn. Use `codex_poll_thread` to check it again.
 
 ## Environment Variables (`mcp_config.json`)
 
@@ -66,6 +71,7 @@ Antigravity discovers the plugin automatically (no restart required).
 | :--- | :--- | :--- |
 | `CODEX_BRIDGE_MODE` | `daemon` | `daemon` (shared local daemon) or `stdio` (isolated child process) |
 | `CODEX_BRIDGE_TRANSPORT` | `unix` (`proxy` on Win32) | `unix` (direct Unix socket) or `proxy` (`codex app-server proxy`) |
+| `CODEX_BRIDGE_ENABLE_RAW_RPC` | unset (disabled) | Set to exactly `1` in the bridge environment and restart it to enable `codex_rpc`. Leave it disabled unless you need direct RPC access. |
 | `CODEX_BRIDGE_STDIO_FALLBACK` | unset | Set to `1` to fall back to `stdio` if daemon startup fails |
 | `CODEX_BIN` | auto-detected | Explicit path to the `codex` executable (auto-checks pnpm/npm/Homebrew/PATH) |
 | `CODEX_DAEMON_SOCKET` | `$CODEX_HOME/app-server-control/app-server-control.sock` | Override daemon control socket path |
@@ -80,7 +86,7 @@ Antigravity discovers the plugin automatically (no restart required).
 npm test
 
 # Rebuild single-file MCP App UI bundle after editing ui/src/*
-npm install
+npm ci
 npm run build:ui
 ```
 

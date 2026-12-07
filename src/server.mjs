@@ -40,7 +40,7 @@ function readUiHtml() {
   }
 }
 
-export function createMcpServer({ client, send }) {
+export function createMcpServer({ client, send, enableRawRpc }) {
   const sendProgress = (progressToken, progress, message) => {
     if (progressToken === undefined || progressToken === null) return;
     send({
@@ -159,7 +159,7 @@ export function createMcpServer({ client, send }) {
 
         case "tools/call": {
           const toolName = params?.name;
-          const toolArgs = params?.arguments || {};
+          const toolArgs = params?.arguments === undefined ? {} : params.arguments;
           const progressToken = params?._meta?.progressToken;
           const emitProgress =
             progressToken !== undefined && progressToken !== null
@@ -167,7 +167,7 @@ export function createMcpServer({ client, send }) {
               : null;
 
           try {
-            const out = await executeTool(client, toolName, toolArgs, { emitProgress });
+            const out = await executeTool(client, toolName, toolArgs, { emitProgress, enableRawRpc });
             const text =
               typeof out.text === "string"
                 ? out.text

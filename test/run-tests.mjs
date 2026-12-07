@@ -4,15 +4,58 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { Duplex, PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 import { CodexAppServerClient } from "../src/codex-client.mjs";
 import { createMcpServer } from "../src/server.mjs";
-import { APP_UI_URI } from "../src/tools.mjs";
+import { APP_UI_URI, executeTool } from "../src/tools.mjs";
+import { connectProxyTransport, StreamWebSocket } from "../src/transport.mjs";
 import { validateLocalImages } from "../src/validators.mjs";
 import { MockCodexAppServer } from "./mock-app-server.mjs";
 
-const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "codex-bridge-test-"));
-const sockPath = path.join(tmpBase, "mock-app-server.sock");
+const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "cb-test-"));
+const sockPath = path.join(tmpBase, "mock.sock");
+
+// The same WebSocket frames and mock RPC server can run over pipes when a
+// sandbox denies Unix socket binding. CI normally exercises the real socket.
+class InMemoryDaemonClient extends CodexAppServerClient {
+  async _openDaemonAndHandshake() {
+    this._resetTransport();
+    const fromServer = new PassThrough();
+    const toServer = new PassThrough();
+    const socket = new Duplex({
+      read() {},
+      write(chunk, encoding, callback) { fromServer.write(chunk, encoding, callback); },
+      destroy(err, callback) {
+        toServer.destroy();
+        fromServer.destroy();
+        callback(err);
+      },
+    });
+    toServer.on("data", (chunk) => socket.push(chunk));
+    this.mock._handleSocket(socket);
+    const transport = new StreamWebSocket(fromServer, toServer, () => socket.destroy());
+    await transport.performHandshake();
+    this.activeMode = "daemon:memory";
+    await this._attachAndInitialize(transport);
+  }
+}
+
+function initRepo(repoDir) {
+  fs.mkdirSync(repoDir);
+  const git = (...args) => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
+  git("init", "-b", "main");
+  git("config", "user.email", "test@example.com");
+  git("config", "user.name", "Tester");
+  fs.writeFileSync(path.join(repoDir, "README.md"), "# Sample\n");
+  git("add", "README.md");
+  const commit = git("commit-tree", git("write-tree"), "-m", "init");
+  git("update-ref", "refs/heads/main", commit);
+  return commit;
+}
 
 describe("antigravity-codex-bridge end-to-end suite", () => {
   let mockServer;
@@ -43,12 +86,20 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
 
   before(async () => {
     mockServer = new MockCodexAppServer(sockPath);
-    await mockServer.start();
-    client = new CodexAppServerClient({
-      mode: "daemon",
-      transport: "unix",
-      socketPath: sockPath,
-    });
+    const options = { mode: "daemon", transport: "unix", socketPath: sockPath, enableRawRpc: false };
+    try {
+      await mockServer.start();
+      client = new CodexAppServerClient(options);
+    } catch (err) {
+      if (!["EPERM", "EACCES"].includes(err.code) || process.env.GITHUB_ACTIONS === "true") throw err;
+      await mockServer.stop();
+      console.warn(`Unix socket binding unavailable (${err.code}); exercising daemon WebSocket RPC over in-memory streams.`);
+      client = new InMemoryDaemonClient(options);
+      client.mock = mockServer;
+    }
+    const desktopBin = path.join(tmpBase, "mock-codex");
+    fs.writeFileSync(desktopBin, '#!/bin/sh\n[ "$1" = app ] || exit 1\nprintf "%s\\n" "$@" > "$(dirname "$0")/desktop.log"\n', { mode: 0o755 });
+    client.codexBin = desktopBin;
     responses = [];
     mcp = createMcpServer({
       client,
@@ -57,8 +108,8 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
   });
 
   after(async () => {
-    client.close();
-    await mockServer.stop();
+    client?.close();
+    await mockServer?.stop();
     fs.rmSync(tmpBase, { recursive: true, force: true });
   });
 
@@ -88,7 +139,7 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
   it("connects to shared daemon Unix socket and returns status, models, and rate limits", async () => {
     const { parsed: st } = await callTool("codex_status", { autoStart: false });
     assert.equal(st.connected, true);
-    assert.equal(st.activeMode, "daemon:unix");
+    assert.equal(st.activeMode, client instanceof InMemoryDaemonClient ? "daemon:memory" : "daemon:unix");
     assert.equal(st.account.account.planType, "plus");
     assert.equal(st.rateLimits.rateLimits.primary.usedPercent, 25);
 
@@ -105,6 +156,7 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
     const tid = started.thread.id;
     assert.ok(tid);
     assert.ok(started.operationId);
+    assert.equal(started.thread.name, "Demo Thread");
 
     const { parsed: turn } = await callTool(
       "codex_send_turn",
@@ -197,6 +249,10 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
       threadId: tid,
     });
     assert.equal(interrupted.interrupted, true);
+    const { parsed: stopped } = await callTool("codex_poll_thread", {
+      threadId: tid, turnId: asyncTurn.turnId, waitSec: 1,
+    });
+    assert.equal(stopped.status, "interrupted");
 
     const { parsed: review } = await callTool("codex_review", {
       threadId: tid,
@@ -210,18 +266,13 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
 
   it("creates an isolated locked Git worktree and binds a Codex thread to it", async () => {
     const repoDir = path.join(tmpBase, "sample-repo");
-    fs.mkdirSync(repoDir);
-    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
-    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
-    execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoDir });
-    fs.writeFileSync(path.join(repoDir, "README.md"), "# Sample\n");
-    execFileSync("git", ["add", "."], { cwd: repoDir });
-    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+    initRepo(repoDir);
 
     const { parsed: res } = await callTool("codex_create_worktree_thread", {
       repoPath: repoDir,
       newBranch: "feat/codex-wt",
       name: "Worktree Task",
+      openInDesktop: true,
       prompt: "Inspect repo",
       wait: true,
       timeoutSec: 5,
@@ -231,6 +282,9 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
     assert.equal(res.worktree.locked, true);
     assert.ok(fs.existsSync(path.join(res.worktree.worktreePath, "README.md")));
     assert.equal(res.thread.cwd, res.worktree.worktreePath);
+    assert.equal(res.thread.name, "Worktree Task");
+    assert.deepEqual(res.desktop, { opened: true, path: res.worktree.worktreePath });
+    assert.equal(fs.readFileSync(path.join(tmpBase, "desktop.log"), "utf8"), `app\n${res.worktree.worktreePath}\n`);
     assert.equal(res.turn.assistantText, "Echo: Inspect repo");
   });
 
@@ -255,6 +309,219 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
 
     assert.throws(() => validateLocalImages(["/nonexistent/file.png"]), /does not exist/);
     assert.throws(() => validateLocalImages(["\\\\server\\share\\x.png"]), /UNC/);
+  });
+
+  it("gates raw RPC by exact environment value or explicit client/server option", async () => {
+    const request = { name: "codex_rpc", arguments: { method: "config/read" } };
+    const environmentKey = "CODEX_BRIDGE_ENABLE_RAW_RPC";
+    const previousValue = process.env[environmentKey];
+    const oldMcp = mcp;
+    try {
+      for (const value of [undefined, "true", "0", "1"]) {
+        if (value === undefined) delete process.env[environmentKey];
+        else process.env[environmentKey] = value;
+        const fresh = new CodexAppServerClient();
+        let calls = 0;
+        fresh.request = async (method) => {
+          calls++;
+          assert.equal(method, request.arguments.method);
+          return { ok: true };
+        };
+        mcp = createMcpServer({ client: fresh, send: (msg) => responses.push(msg) });
+        const reply = await callMcp("tools/call", request);
+        assert.equal(reply.result.isError, value !== "1");
+        if (value !== "1") assert.match(reply.result.content[0].text, /CODEX_BRIDGE_ENABLE_RAW_RPC=1/);
+        assert.equal(calls, value === "1" ? 1 : 0);
+      }
+
+      delete process.env[environmentKey];
+      const explicit = new CodexAppServerClient({ enableRawRpc: true });
+      explicit.request = async () => ({ ok: true });
+      assert.deepEqual((await executeTool(explicit, request.name, request.arguments)).data, { ok: true });
+
+      mcp = createMcpServer({ client, send: (msg) => responses.push(msg), enableRawRpc: true });
+      const enabled = await callMcp("tools/call", request);
+      assert.equal(enabled.result.isError, false);
+      assert.equal(JSON.parse(enabled.result.content[0].text).config.model, "gpt-6.1-sol");
+    } finally {
+      mcp = oldMcp;
+      if (previousValue === undefined) delete process.env[environmentKey];
+      else process.env[environmentKey] = previousValue;
+    }
+  });
+
+  it("keeps completed and failed turn states when the notification precedes the start response", async () => {
+    const { parsed: started } = await callTool("codex_start_thread", { cwd: tmpBase });
+    const threadId = started.thread.id;
+    const { parsed: completed } = await callTool("codex_send_turn", {
+      threadId, prompt: "__COMPLETE_BEFORE_RESPONSE__", wait: false,
+    });
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.assistantText, "Already complete");
+    assert.equal(client.threads.get(threadId).activeTurnId, null);
+
+    const { parsed: failed } = await callTool("codex_send_turn", {
+      threadId, prompt: "__FAIL_BEFORE_RESPONSE__", wait: true, timeoutSec: 1,
+    });
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.error.message, "Mock turn failed");
+    assert.equal(client.getTurnSnapshot(threadId, completed.turnId).status, "completed");
+  });
+
+  it("returns timeout only to the waiter and wakes pending waiters on disconnect", async () => {
+    const { parsed: started } = await callTool("codex_start_thread", { cwd: tmpBase });
+    const threadId = started.thread.id;
+    const { parsed: run } = await callTool("codex_send_turn", { threadId, prompt: "__HOLD_OPEN__", wait: false });
+    assert.equal(run.status, "inProgress");
+    const { parsed: waited } = await callTool("codex_poll_thread", { threadId, waitSec: 0.01 });
+    assert.equal(waited.status, "timeout");
+    assert.equal(client.getTurnSnapshot(threadId, run.turnId).status, "inProgress");
+
+    const waiting = client.waitForTurn(threadId, run.turnId, 5000);
+    for (const socket of mockServer.sockets) socket.destroy();
+    assert.equal((await waiting).status, "disconnected");
+    await client.ensureConnected({ autoStart: false });
+    assert.equal(client.getTurnSnapshot(threadId, run.turnId).status, "disconnected");
+  });
+
+  it("invalidates pending approvals on disconnect and rejects stale replies after ID reuse", async () => {
+    const { parsed: started } = await callTool("codex_start_thread", { cwd: tmpBase });
+    const { parsed: blocked } = await callTool("codex_send_turn", {
+      threadId: started.thread.id, prompt: "__REQUIRE_APPROVAL__", timeoutSec: 1,
+    });
+    const old = blocked.pendingApprovals[0];
+    assert.equal(old.epoch, client.connectionEpoch);
+    const closed = once(client.transport, "close");
+    for (const socket of mockServer.sockets) socket.destroy();
+    await closed;
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(client.getTurnSnapshot(started.thread.id, blocked.turnId).status, "disconnected");
+    assert.ok(client.connectionEpoch > old.epoch);
+    await client.ensureConnected({ autoStart: false });
+
+    const socket = [...mockServer.sockets].find((s) => !s.destroyed);
+    const next = once(client, "approvalRequested");
+    mockServer._send(socket, { id: old.id, method: old.method, params: old.params });
+    const [current] = await next;
+    assert.notEqual(current.epoch, old.epoch);
+    const args = { action: "respond", requestId: old.id, decision: "accept" };
+    await assert.rejects(executeTool(client, "codex_respond_approval", { ...args, epoch: old.epoch }), /this connection/);
+    await assert.rejects(executeTool(client, "codex_respond_approval", args), /provide its current epoch/);
+    mockServer.pendingServerRequests.delete(String(old.id));
+    await executeTool(client, "codex_respond_approval", { ...args, epoch: current.epoch });
+    assert.equal(client.pendingApprovals.size, 0);
+  });
+
+  it("validates write parameters and routes approval responses by request method", async () => {
+    const invalid = [
+      ["codex_ui_update_config", { model: "  " }, /model.*non-empty/],
+      ["codex_ui_update_config", { reasoningEffort: "invalid" }, /Unsupported reasoningEffort/],
+      ["codex_manage_thread", { action: "archive", threadId: " " }, /threadId.*non-empty/],
+      ["codex_manage_thread", { action: "rename", threadId: "t", name: 10 }, /name.*non-empty/],
+      ["codex_manage_thread", { action: "nonsense", threadId: "t" }, /action must be one of/],
+      ["codex_manage_thread", { action: "archive", threadId: "t", beforeTurnId: "turn" }, /beforeTurnId is not valid/],
+      ["codex_send_turn", { threadId: "t", prompt: "test", approvalPolicy: "invalid" }, /approvalPolicy must be one of/],
+      ["codex_ui_thread_action", { action: "openDesktop", threadId: "", cwd: tmpBase }, /threadId/],
+      ["codex_respond_approval", { action: "delete", requestId: 1 }, /action must be one of/],
+      ["codex_respond_approval", { action: "respond", requestId: "" }, /requestId.*non-empty/],
+      ["codex_start_thread", { cwd: tmpBase, openInDesktop: "true" }, /openInDesktop.*boolean/],
+    ];
+    for (const [name, args, error] of invalid) await assert.rejects(executeTool(client, name, args), error);
+
+    const socket = [...mockServer.sockets].find((s) => !s.destroyed);
+    async function approval(method, params, badArgs, goodArgs, expectedResult) {
+      const requestId = mockServer.nextServerReqId++;
+      const requested = once(client, "approvalRequested");
+      mockServer._send(socket, { id: requestId, method, params });
+      const [req] = await requested;
+      const response = new Promise((resolve) => mockServer.pendingServerRequests.set(String(requestId), resolve));
+      for (const payload of badArgs) {
+        await assert.rejects(executeTool(client, "codex_ui_respond_approval", { requestId, ...payload }));
+        assert.ok(client.pendingApprovals.has(String(requestId)));
+      }
+      await executeTool(client, "codex_ui_respond_approval", { requestId, epoch: req.epoch, ...goodArgs });
+      assert.deepEqual(await response, expectedResult);
+    }
+    await approval("item/tool/requestUserInput", { questions: [{ id: "color" }] },
+      [{ decision: "accept" }, { answers: { color: false } }, { answers: { other: "blue" } }],
+      { answers: { color: ["blue"] } }, { answers: { color: { answers: ["blue"] } } });
+    await approval("item/permissions/requestApproval", {},
+      [{ decision: "accept" }, { rawResult: [] }],
+      { rawResult: { permissions: {} } }, { permissions: {} });
+    await approval("item/fileChange/requestApproval", {},
+      [{ decision: "approved" }, { rawResult: { decision: "accept" } }],
+      { decision: "decline" }, { decision: "decline" });
+    await approval("execCommandApproval", {},
+      [{ answers: { question: "yes" } }],
+      { decision: "acceptForSession" }, { decision: "approved_for_session" });
+    await approval("applyPatchApproval", {}, [],
+      { decision: "decline" }, { decision: { denied: { rejection: "Declined by user" } } });
+  });
+
+  it("opens only existing directories and supports Desktop actions for new and saved threads", async () => {
+    const desktopLog = path.join(tmpBase, "desktop.log");
+    fs.rmSync(desktopLog, { force: true });
+    const file = path.join(tmpBase, "not-directory");
+    fs.writeFileSync(file, "not a directory");
+    for (const [projectPath, error] of [
+      [" ", /path.*non-empty/],
+      [tmpBase + "\0", /path.*non-empty/],
+      [file, /not a directory/],
+      [path.join(tmpBase, "missing"), /does not exist/],
+    ]) {
+      await assert.rejects(executeTool(client, "codex_open_project", { path: projectPath }), error);
+    }
+    assert.equal(fs.existsSync(desktopLog), false);
+
+    const projectPath = path.join(tmpBase, "project with spaces");
+    fs.mkdirSync(projectPath);
+    const relative = path.relative(process.cwd(), projectPath);
+    const { parsed: opened } = await callTool("codex_open_project", { path: relative });
+    assert.deepEqual(opened, { opened: true, path: projectPath });
+    assert.equal(fs.readFileSync(desktopLog, "utf8"), `app\n${projectPath}\n`);
+    fs.rmSync(desktopLog);
+    const { parsed: started } = await callTool("codex_start_thread", { cwd: projectPath, openInDesktop: true });
+    assert.deepEqual(started.desktop, opened);
+    assert.equal(fs.readFileSync(desktopLog, "utf8"), `app\n${projectPath}\n`);
+    fs.rmSync(desktopLog);
+    const { parsed: fromCard } = await callTool("codex_ui_thread_action", {
+      action: "openDesktop", threadId: started.thread.id,
+    });
+    assert.deepEqual(fromCard, opened);
+    assert.equal(fs.readFileSync(desktopLog, "utf8"), `app\n${projectPath}\n`);
+  });
+
+  it("records recovery details and usable cleanup commands when worktree thread setup fails", async () => {
+    const repo = path.join(tmpBase, "recovery's repo");
+    const commit = initRepo(repo);
+    for (const failure of ["failThreadStart", "failThreadName"]) {
+      const worktreePath = path.join(tmpBase, `recovery's ${failure}`);
+      const newBranch = `recover/${failure}`;
+      mockServer[failure] = true;
+      try {
+        await assert.rejects(executeTool(client, "codex_create_worktree_thread", {
+          repoPath: repo, worktreePath, newBranch, name: "Cannot finish",
+        }), (err) => {
+          assert.ok(err.message.includes(worktreePath));
+          assert.ok(err.message.includes(newBranch));
+          assert.ok(err.message.includes(commit));
+          const [, operationId] = err.message.match(/operationId=(op_\w+)/);
+          const entry = client.getOperation(operationId);
+          assert.equal(entry.worktreePath, worktreePath);
+          assert.equal(entry.branch, newBranch);
+          assert.equal(entry.commit, commit);
+          assert.equal(Boolean(entry.threadId), failure === "failThreadName");
+          assert.ok(fs.existsSync(worktreePath));
+          const [, cleanup] = err.message.split("To remove it after checking for changes: ");
+          assert.match(cleanup, /worktree unlock .* && .*worktree remove/);
+          execFileSync("/bin/sh", ["-c", cleanup]);
+          assert.equal(fs.existsSync(worktreePath), false);
+          return true;
+        });
+      } finally {
+        mockServer[failure] = false;
+      }
+    }
   });
 
   it("boots MCP server cleanly when invoked through a symlinked plugin path", async () => {
@@ -289,4 +556,56 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
     rl.close();
     assert.equal(response.result.serverInfo.name, "antigravity-codex-bridge");
   });
+});
+
+it("completes initialize/initialized and RPC against a standalone stdio child process", { timeout: 5000 }, async () => {
+  const child = new CodexAppServerClient({
+    mode: "stdio",
+    codexBin: process.execPath,
+    stdioArgs: [fileURLToPath(new URL("./mock-stdio-app-server.mjs", import.meta.url))],
+    requestTimeoutMs: 1000,
+  });
+  try {
+    assert.deepEqual(await child.request("mock/echo", { value: "你好" }), { value: "你好", transport: "stdio" });
+    assert.equal(child.activeMode, "stdio");
+    assert.equal(child.initialized, true);
+    assert.equal(child.serverInfo.userAgent, "mock-stdio");
+    await assert.rejects(child.request("mock/unknown"), /Unknown RPC/);
+  } finally {
+    child.close();
+  }
+});
+
+it("rejects a missing proxy executable during handshake without an unhandled error", async () => {
+  await assert.rejects(
+    connectProxyTransport({ codexBin: path.join(tmpBase, "no-such-codex") }, 1000),
+    /ENOENT/
+  );
+});
+
+it("renders only the controls appropriate for each approval request", () => {
+  const ui = fs.readFileSync(new URL("../ui/src/main.js", import.meta.url), "utf8")
+    .replace(/^import [\s\S]+? from "@modelcontextprotocol\/ext-apps";/, "")
+    .replace(/boot\(\);\s*$/, "");
+  const sandbox = { navigator: { language: "en" }, App: class {} };
+  const { cmd, input, unknown } = vm.runInNewContext(ui + `
+    state.data = { pendingApprovals: [{
+      id: 1, epoch: 4, method: "item/fileChange/requestApproval", params: {}
+    }] };
+    const cmd = renderApprovalsTab();
+    state.data.pendingApprovals[0] = { id: 1, epoch: 4, method: "item/tool/requestUserInput",
+      params: { questions: [{ id: "one", question: "<question>" }, { id: "two", isSecret: true }] } };
+    const input = renderApprovalsTab();
+    state.data.pendingApprovals[0] = { id: 1, epoch: 4, method: "other", params: { a: "visible" } };
+    ({ cmd, input, unknown: renderApprovalsTab() });
+  `, sandbox);
+  assert.match(cmd, /data-decision="acceptForSession"/);
+  assert.match(cmd, /data-epoch="4"/);
+  assert.match(input, /&lt;question&gt;/);
+  assert.match(input, /type="password"/);
+  assert.match(input, /data-answer-form/);
+  assert.doesNotMatch(input, /data-decision/);
+  assert.match(unknown, /visible/);
+  assert.match(unknown, /Read only/);
+  assert.doesNotMatch(unknown, /<button|data-answer-form/);
 });

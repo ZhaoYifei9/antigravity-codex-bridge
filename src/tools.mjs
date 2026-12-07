@@ -1,8 +1,22 @@
-import { compactThread, summarizeItem } from "./codex-client.mjs";
+import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import { approvalThreadId, compactThread, summarizeItem } from "./codex-client.mjs";
 import { buildUserInput } from "./validators.mjs";
 import { createGitWorktree } from "./worktrees.mjs";
 
 export const APP_UI_URI = "ui://codex-bridge/app.html";
+
+const execFileAsync = promisify(execFile);
+const APPROVAL_DECISIONS = ["accept", "acceptForSession", "decline", "cancel"];
+const LEGACY_DECISIONS = {
+  accept: "approved",
+  acceptForSession: "approved_for_session",
+  decline: { denied: { rejection: "Declined by user" } },
+  cancel: "abort",
+};
+const STANDARD_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 const APP_ONLY_META = {
   ui: { visibility: ["app"] },
@@ -126,6 +140,15 @@ export const TOOLS = [
     },
   },
   {
+    name: "codex_open_project",
+    description: "Open an existing local directory in Codex Desktop without creating a thread.",
+    inputSchema: {
+      type: "object",
+      required: ["path"],
+      properties: { path: { type: "string", description: "Local project directory to open." } },
+    },
+  },
+  {
     name: "codex_start_thread",
     description:
       "Create a new Codex thread on the shared local app-server daemon (visible to Codex CLI and Desktop).",
@@ -144,6 +167,7 @@ export const TOOLS = [
           enum: ["untrusted", "on-request", "never"],
           description: "Approval policy for commands and file edits.",
         },
+        openInDesktop: { type: "boolean", description: "Open the thread directory in Codex Desktop after creation." },
         name: { type: "string", description: "Optional human-readable title." },
         developerInstructions: {
           type: "string",
@@ -177,6 +201,7 @@ export const TOOLS = [
           type: "string",
           description: "Optional explicit target path for the new worktree.",
         },
+        openInDesktop: { type: "boolean", description: "Open the thread directory in Codex Desktop after creation." },
         name: { type: "string", description: "Optional thread title." },
         model: { type: "string", description: "Optional model override." },
         sandbox: {
@@ -375,14 +400,15 @@ export const TOOLS = [
           type: ["string", "number"],
           description: "Required when action='respond'.",
         },
+        epoch: { type: "integer", description: "Connection epoch from the listed request. Required when a request ID is reused after reconnecting." },
         decision: {
           type: "string",
-          enum: ["accept", "acceptForSession", "decline", "cancel"],
+          enum: APPROVAL_DECISIONS,
           description: "Decision for command execution or file change approval requests.",
         },
         answers: {
           type: "object",
-          description: "For item/tool/requestUserInput: map of questionId -> string or string[].",
+          description: "For item/tool/requestUserInput: map of questionId to a string, string[], or { answers: string[] }.",
         },
         rawResult: {
           type: "object",
@@ -398,7 +424,7 @@ export const TOOLS = [
   {
     name: "codex_rpc",
     description:
-      "Raw escape hatch to call any Codex App-Server JSON-RPC method directly (e.g. config/read, skills/list, account/rateLimits/read, thread/goal/get).",
+      "Raw escape hatch to call a Codex App-Server JSON-RPC method. Disabled unless CODEX_BRIDGE_ENABLE_RAW_RPC=1.",
     inputSchema: {
       type: "object",
       required: ["method"],
@@ -437,7 +463,7 @@ export const TOOLS = [
   },
   {
     name: "codex_ui_thread_action",
-    description: "App-only: perform thread actions (read, interrupt, archive, unarchive, compact, fork, rename).",
+    description: "App-only: perform thread actions (read, interrupt, archive, unarchive, compact, fork, rename, openDesktop).",
     _meta: APP_ONLY_META,
     inputSchema: {
       type: "object",
@@ -445,7 +471,7 @@ export const TOOLS = [
       properties: {
         action: {
           type: "string",
-          enum: ["read", "interrupt", "archive", "unarchive", "compact", "fork", "rename"],
+          enum: ["read", "interrupt", "archive", "unarchive", "compact", "fork", "rename", "openDesktop"],
         },
         threadId: { type: "string" },
         name: { type: "string" },
@@ -461,7 +487,8 @@ export const TOOLS = [
       required: ["requestId"],
       properties: {
         requestId: { type: ["string", "number"] },
-        decision: { type: "string", enum: ["accept", "acceptForSession", "decline", "cancel"] },
+        epoch: { type: "integer" },
+        decision: { type: "string", enum: APPROVAL_DECISIONS },
         answers: { type: "object" },
         rawResult: { type: "object" },
       },
@@ -576,51 +603,148 @@ async function buildUiOverview(client, { limit = 25, archived = false } = {}) {
   };
 }
 
-function buildApprovalResult(existing, args) {
-  if (args.rawResult && typeof args.rawResult === "object") {
-    return args.rawResult;
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function matchesType(value, type) {
+  switch (type) {
+    case "string": return typeof value === "string" && value.trim() !== "" && !value.includes("\0");
+    case "number": return Number.isFinite(value);
+    case "integer": return Number.isSafeInteger(value) && value >= 0;
+    case "object": return isObject(value);
+    case "array": return Array.isArray(value);
+    case "null": return value === null;
+    default: return typeof value === type;
   }
-  if (existing.method === "item/tool/requestUserInput") {
-    if (!args.answers || typeof args.answers !== "object") {
-      throw new Error("answers object is required for item/tool/requestUserInput requests.");
+}
+
+const STRICT_TOOL_SCHEMAS = new Map(TOOLS.filter(({ name }) => [
+  "codex_ui_update_config", "codex_ui_thread_action", "codex_ui_respond_approval",
+  "codex_respond_approval", "codex_manage_thread", "codex_open_project",
+  "codex_start_thread", "codex_create_worktree_thread", "codex_resume_thread",
+  "codex_send_turn", "codex_poll_thread", "codex_steer_turn", "codex_interrupt_turn",
+  "codex_review", "codex_rpc",
+].includes(name)).map(({ name, inputSchema }) => {
+  inputSchema.additionalProperties = false;
+  return [name, inputSchema];
+}));
+
+function validateToolArgs(name, args) {
+  const schema = STRICT_TOOL_SCHEMAS.get(name);
+  if (!schema) return;
+  if (!isObject(args)) throw new Error(`${name} arguments must be an object.`);
+  for (const field of schema.required ?? []) {
+    if (!Object.hasOwn(args, field) || args[field] === undefined) throw new Error(`${field} is required.`);
+  }
+  for (const [field, value] of Object.entries(args)) {
+    if (!Object.hasOwn(schema.properties, field)) throw new Error(`Unexpected parameter: ${field}.`);
+    const spec = schema.properties[field];
+    if (value === undefined) continue;
+    if (spec.enum && !spec.enum.includes(value)) {
+      throw new Error(`${field} must be one of: ${spec.enum.join(", ")}.`);
     }
-    const normalized = {};
-    for (const [qid, val] of Object.entries(args.answers)) {
-      if (Array.isArray(val)) {
-        normalized[qid] = { answers: val.map(String) };
-      } else if (val && typeof val === "object" && Array.isArray(val.answers)) {
-        normalized[qid] = { answers: val.answers.map(String) };
-      } else {
-        normalized[qid] = { answers: [String(val)] };
+    const types = [spec.type].flat();
+    if (!types.some((type) => matchesType(value, type)) ||
+        (Array.isArray(value) && spec.items && value.some((item) => !matchesType(item, spec.items.type))) ||
+        (field === "requestId" && typeof value === "number" && !Number.isSafeInteger(value))) {
+      const labels = types.map((type) => type === "string" ? "non-empty string" : type);
+      throw new Error(`${field} must be a valid ${labels.join(" or ")}.`);
+    }
+  }
+}
+
+async function openProject(client, targetPath) {
+  if (!matchesType(targetPath, "string")) throw new Error("path must be a non-empty directory path.");
+  const resolvedPath = path.resolve(targetPath);
+  let info;
+  try {
+    info = await stat(resolvedPath);
+  } catch (err) {
+    throw new Error(`Project directory does not exist or is not accessible: ${resolvedPath}`, { cause: err });
+  }
+  if (!info.isDirectory()) throw new Error(`Project path is not a directory: ${resolvedPath}`);
+  await execFileAsync(client.codexBin, ["app", resolvedPath], { timeout: 30000 });
+  return { opened: true, path: resolvedPath };
+}
+
+function shellQuote(value) {
+  return "'" + value.replaceAll("'", "'\"'\"'") + "'";
+}
+
+function buildApprovalResult(existing, args) {
+  const method = existing.method;
+  const requireOnly = (field) => {
+    if (["decision", "answers", "rawResult"].some((key) => key !== field && args[key] !== undefined)) {
+      throw new Error(`Only ${field} is accepted for '${method}' requests.`);
+    }
+  };
+
+  if (method === "item/commandExecution/requestApproval" ||
+      method === "item/fileChange/requestApproval" || method === "execCommandApproval" ||
+      method === "applyPatchApproval") {
+    requireOnly("decision");
+    if (!APPROVAL_DECISIONS.includes(args.decision)) {
+      throw new Error(`decision is required for '${method}' and must be one of: ${APPROVAL_DECISIONS.join(", ")}.`);
+    }
+    if (method === "item/commandExecution/requestApproval") {
+      const available = existing.params?.availableDecisions;
+      if ((Array.isArray(available) && !available.includes(args.decision)) ||
+          (existing.params?.kind === "humanCommand" && args.decision === "acceptForSession")) {
+        throw new Error(`decision '${args.decision}' is not available for this request.`);
       }
     }
-    return { answers: normalized };
+    const legacy = method === "execCommandApproval" || method === "applyPatchApproval";
+    return { decision: legacy ? LEGACY_DECISIONS[args.decision] : args.decision };
   }
-  if (!args.decision) {
-    throw new Error(
-      `decision ('accept'|'acceptForSession'|'decline'|'cancel') or rawResult is required for '${existing.method}'.`
-    );
+
+  if (method === "item/tool/requestUserInput") {
+    requireOnly("answers");
+    if (!isObject(args.answers)) throw new Error("answers object is required for item/tool/requestUserInput requests.");
+    const questionIds = Array.isArray(existing.params?.questions)
+      ? new Set(existing.params.questions.map(({ id }) => id))
+      : null;
+    const entries = Object.entries(args.answers);
+    if (!entries.length) throw new Error("answers must contain at least one answer.");
+    const answers = Object.fromEntries(entries.map(([id, value]) => {
+      if (!matchesType(id, "string") || (questionIds && !questionIds.has(id))) {
+        throw new Error(`Unknown question ID: '${id}'.`);
+      }
+      const values = typeof value === "string" ? [value]
+        : isObject(value) && Object.keys(value).length === 1 && Object.hasOwn(value, "answers")
+          ? value.answers
+          : value;
+      if (!Array.isArray(values) || !values.length || values.some((v) => !matchesType(v, "string"))) {
+        throw new Error(`Answer for '${id}' must be a non-empty string or an array of non-empty strings.`);
+      }
+      return [id, { answers: values }];
+    }));
+    if (questionIds && entries.length !== questionIds.size) {
+      throw new Error("Provide an answer for each requested question.");
+    }
+    return { answers };
   }
-  return { decision: args.decision };
+
+  requireOnly("rawResult");
+  if (!isObject(args.rawResult)) throw new Error(`rawResult is required for '${method}' requests.`);
+  return args.rawResult;
 }
 
 async function runTurnAndOptionallyWait(client, threadId, params, { wait, timeoutSec, emitProgress }) {
-  const res = await client.request("turn/start", params);
-  const turnId = res?.turn?.id;
-  if (turnId) {
-    const st = client._getThreadState(threadId);
-    st.activeTurnId = turnId;
-    st.lastTurnId = turnId;
-    st.lastTurnStatus = res?.turn?.status || "inProgress";
+  let res;
+  try {
+    res = await client.request("turn/start", params);
+  } catch (err) {
+    if (err.code !== "CODEX_BRIDGE_DISCONNECTED") throw err;
+    // No response means we cannot safely attribute an existing turn to this call.
+    return { started: null, threadId, turnId: null, status: "disconnected", error: err.message };
   }
+  const turnId = res?.turn?.id;
+  if (!turnId) throw new Error("Codex turn/start returned no turn ID.");
+  client.recordTurn(threadId, res.turn);
 
-  if (!wait || !turnId) {
-    return {
-      started: true,
-      threadId,
-      turnId: turnId || null,
-      status: res?.turn?.status || "inProgress",
-    };
+  if (!wait) {
+    return { started: true, ...client.getTurnSnapshot(threadId, turnId) };
   }
 
   let progressCount = 0;
@@ -638,16 +762,16 @@ async function runTurnAndOptionallyWait(client, threadId, params, { wait, timeou
     client.on("progress", onProgress);
   }
 
+  let snap;
   try {
     const timeoutMs = Math.min(600, Math.max(1, Number(timeoutSec ?? 120))) * 1000;
-    await client.waitForTurn(threadId, turnId, timeoutMs);
+    snap = await client.waitForTurn(threadId, turnId, timeoutMs);
   } finally {
     if (emitProgress) {
       client.off("progress", onProgress);
     }
   }
 
-  const snap = client.getTurnSnapshot(threadId, turnId);
   if (snap.status === "completed" && !snap.assistantText) {
     try {
       const full = await client.request("thread/read", {
@@ -674,6 +798,10 @@ async function runTurnAndOptionallyWait(client, threadId, params, { wait, timeou
  * Execute an MCP tool call. Returns `{ data, structuredContent? }`.
  */
 export async function executeTool(client, name, args = {}, ctx = {}) {
+  if (name === "codex_rpc" && client.enableRawRpc !== true && ctx.enableRawRpc !== true) {
+    throw new Error("codex_rpc is disabled. Set CODEX_BRIDGE_ENABLE_RAW_RPC=1 in the bridge server environment and restart it to enable raw RPC.");
+  }
+  validateToolArgs(name, args);
   switch (name) {
     case "codex_control_center": {
       const overview = await buildUiOverview(client, { limit: 25 });
@@ -708,6 +836,16 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         });
       }
       if (args.reasoningEffort !== undefined) {
+        if (args.reasoningEffort !== null && !STANDARD_REASONING_EFFORTS.includes(args.reasoningEffort)) {
+          // Newer Codex versions can advertise additional model-specific efforts.
+          const models = await client.request("model/list", { limit: 50, includeHidden: false });
+          const supported = models?.data?.some((model) =>
+            model.supportedReasoningEfforts?.some((entry) =>
+              (entry.reasoningEffort ?? entry) === args.reasoningEffort
+            )
+          );
+          if (!supported) throw new Error(`Unsupported reasoningEffort: '${args.reasoningEffort}'.`);
+        }
         edits.push({
           keyPath: "model_reasoning_effort",
           value: args.reasoningEffort,
@@ -725,7 +863,18 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
       return { data: { writeRes, overview }, structuredContent: { writeRes, overview } };
     }
 
+    case "codex_open_project": {
+      return { data: await openProject(client, args.path) };
+    }
+
     case "codex_ui_thread_action": {
+      if (args.action === "openDesktop") {
+        const res = await client.request("thread/read", { threadId: args.threadId, includeTurns: false });
+        const cwd = res?.thread?.cwd;
+        if (!cwd) throw new Error(`Thread '${args.threadId}' has no project directory to open.`);
+        const data = await openProject(client, cwd);
+        return { data, structuredContent: data };
+      }
       if (args.action === "read") {
         const readRes = await executeTool(client, "codex_read_thread", {
           threadId: args.threadId,
@@ -752,6 +901,7 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
       const res = await executeTool(client, "codex_respond_approval", {
         action: "respond",
         requestId: args.requestId,
+        epoch: args.epoch,
         decision: args.decision,
         answers: args.answers,
         rawResult: args.rawResult,
@@ -874,22 +1024,33 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
       if (args.ephemeral !== undefined) params.ephemeral = args.ephemeral;
 
       const res = await client.request("thread/start", params);
-      const threadId = res?.thread?.id;
-      if (threadId) {
-        client._getThreadState(threadId);
-        if (args.name) {
-          await client.request("thread/name/set", { threadId, name: args.name });
+      const thread = compactThread(res?.thread);
+      const threadId = thread?.id;
+      if (!threadId) throw new Error("Codex thread/start returned no thread ID.");
+      const cwd = thread.cwd || res?.cwd || args.cwd || null;
+      client._getThreadState(threadId);
+      const op = client.recordOperation("start_thread", { threadId, cwd });
+      if (args.name) {
+        await client.request("thread/name/set", { threadId, name: args.name });
+        thread.name = args.name;
+      }
+      let desktop;
+      if (args.openInDesktop) {
+        try {
+          desktop = await openProject(client, cwd);
+        } catch (err) {
+          throw new Error(`Thread '${threadId}' was created (${op.operationId}), but Codex Desktop could not open the project: ${err.message}`, { cause: err });
         }
       }
-      const op = client.recordOperation("start_thread", { threadId, cwd: args.cwd || null });
       return {
         data: {
           operationId: op.operationId,
-          thread: compactThread(res?.thread),
+          thread,
           model: res?.model ?? null,
-          cwd: res?.cwd ?? null,
+          cwd,
           sandbox: res?.sandbox ?? null,
           approvalPolicy: res?.approvalPolicy ?? null,
+          ...(desktop && { desktop }),
         },
       };
     }
@@ -901,53 +1062,61 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         newBranch: args.newBranch || null,
         worktreePath: args.worktreePath || null,
       });
-
-      const startParams = { cwd: wt.worktreePath };
-      if (args.model) startParams.model = args.model;
-      if (args.sandbox) startParams.sandbox = args.sandbox;
-      if (args.approvalPolicy) startParams.approvalPolicy = args.approvalPolicy;
-
-      const startRes = await client.request("thread/start", startParams);
-      const threadId = startRes?.thread?.id;
-      if (threadId) {
-        client._getThreadState(threadId);
-        if (args.name) {
-          await client.request("thread/name/set", { threadId, name: args.name });
-        }
-      }
-
-      let turnResult = null;
-      if (args.prompt && threadId) {
-        turnResult = await runTurnAndOptionallyWait(
-          client,
-          threadId,
-          {
-            threadId,
-            input: buildUserInput(args.prompt),
-          },
-          {
-            wait: args.wait !== false,
-            timeoutSec: args.timeoutSec ?? 120,
-            emitProgress: ctx.emitProgress,
-          }
-        );
-      }
-
       const op = client.recordOperation("create_worktree_thread", {
-        threadId,
+        threadId: null,
+        repoRoot: wt.repoRoot,
         worktreePath: wt.worktreePath,
         commit: wt.commit,
         branch: wt.branch,
       });
 
-      return {
-        data: {
+      try {
+        const startParams = { cwd: wt.worktreePath };
+        if (args.model) startParams.model = args.model;
+        if (args.sandbox) startParams.sandbox = args.sandbox;
+        if (args.approvalPolicy) startParams.approvalPolicy = args.approvalPolicy;
+        const startRes = await client.request("thread/start", startParams);
+        const thread = compactThread(startRes?.thread);
+        const threadId = thread?.id;
+        if (!threadId) throw new Error("Codex thread/start returned no thread ID.");
+        op.threadId = threadId;
+        client._getThreadState(threadId);
+        if (args.name) {
+          await client.request("thread/name/set", { threadId, name: args.name });
+          thread.name = args.name;
+        }
+
+        const desktop = args.openInDesktop ? await openProject(client, wt.worktreePath) : null;
+        const turn = args.prompt ? await runTurnAndOptionallyWait(
+          client,
+          threadId,
+          { threadId, input: buildUserInput(args.prompt) },
+          {
+            wait: args.wait !== false,
+            timeoutSec: args.timeoutSec ?? 120,
+            emitProgress: ctx.emitProgress,
+          }
+        ) : null;
+
+        return { data: {
           operationId: op.operationId,
           worktree: wt,
-          thread: compactThread(startRes?.thread),
-          turn: turnResult,
-        },
-      };
+          thread,
+          turn,
+          ...(desktop && { desktop }),
+        } };
+      } catch (err) {
+        const git = `git -C ${shellQuote(wt.repoRoot)} worktree`;
+        const target = shellQuote(wt.worktreePath);
+        const cleanup = `${git} unlock -- ${target} && ${git} remove -- ${target}`;
+        const threadInfo = op.threadId ? `, threadId=${op.threadId}` : "";
+        throw new Error(
+          `Worktree was created, but setup did not finish: ${err.message}\n` +
+          `operationId=${op.operationId}, worktreePath=${wt.worktreePath}, branch=${wt.branch || "(detached)"}, commit=${wt.commit}${threadInfo}.\n` +
+          `To remove it after checking for changes: ${cleanup}`,
+          { cause: err }
+        );
+      }
     }
 
     case "codex_resume_thread": {
@@ -998,10 +1167,10 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
       const st = client._getThreadState(threadId);
       const turnId = args.turnId || st.activeTurnId || st.lastTurnId;
       const waitSec = Math.min(300, Math.max(0, Number(args.waitSec ?? 0)));
-      if (waitSec > 0 && turnId) {
-        await client.waitForTurn(threadId, turnId, waitSec * 1000);
-      }
-      return { data: client.getTurnSnapshot(threadId, turnId) };
+      const data = waitSec > 0 && turnId
+        ? await client.waitForTurn(threadId, turnId, waitSec * 1000)
+        : client.getTurnSnapshot(threadId, turnId);
+      return { data };
     }
 
     case "codex_steer_turn": {
@@ -1064,17 +1233,28 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
 
       const res = await client.request("review/start", { threadId, target });
       const turnId = res?.turn?.id;
+      client.recordTurn(threadId, res?.turn);
       const wait = args.wait !== false;
       if (!wait || !turnId) {
-        return { data: { started: true, threadId, turnId: turnId || null, raw: res } };
+        return { data: { started: true, ...client.getTurnSnapshot(threadId, turnId), raw: res } };
       }
       const timeoutMs = Math.min(600, Math.max(1, Number(args.timeoutSec ?? 180))) * 1000;
-      await client.waitForTurn(threadId, turnId, timeoutMs);
-      return { data: client.getTurnSnapshot(threadId, turnId) };
+      return { data: await client.waitForTurn(threadId, turnId, timeoutMs) };
     }
 
     case "codex_manage_thread": {
       const { action, threadId } = args;
+      const actionFields = {
+        fork: ["lastTurnId", "cwd", "model", "name"],
+        rename: ["name"],
+        revert: ["beforeTurnId"],
+      };
+      for (const [field, value] of Object.entries(args)) {
+        if (value !== undefined && field !== "action" && field !== "threadId" &&
+            !(actionFields[action] || []).includes(field)) {
+          throw new Error(`${field} is not valid for action='${action}'.`);
+        }
+      }
       switch (action) {
         case "fork": {
           const params = { threadId, excludeTurns: true };
@@ -1091,7 +1271,9 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
               });
             }
           }
-          return { data: { forked: true, thread: compactThread(res?.thread) } };
+          const thread = compactThread(res?.thread);
+          if (thread?.id && args.name) thread.name = args.name;
+          return { data: { forked: true, thread } };
         }
         case "compact": {
           const res = await client.request("thread/compact/start", { threadId });
@@ -1132,8 +1314,12 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
 
     case "codex_respond_approval": {
       if (args.action === "list") {
+        if (Object.keys(args).some((key) => key !== "action" && key !== "threadId")) {
+          throw new Error("Only threadId may be supplied with action='list'.");
+        }
         return { data: { pendingApprovals: client.getPendingApprovals(args.threadId || null) } };
       }
+      if (args.threadId !== undefined) throw new Error("threadId is only valid with action='list'.");
       if (args.requestId === undefined || args.requestId === null) {
         throw new Error("requestId is required when action='respond'.");
       }
@@ -1143,18 +1329,18 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
       }
 
       const result = buildApprovalResult(existing, args);
-      const responded = client.respondServerRequest(args.requestId, result);
+      const responded = client.respondServerRequest(args.requestId, result, args.epoch);
       const waitSec = Math.min(300, Math.max(0, Number(args.waitSec ?? 0)));
-      const tid = responded.params?.threadId;
+      const tid = approvalThreadId(responded.params);
       if (waitSec > 0 && tid) {
         const st = client._getThreadState(tid);
         const turnId = responded.params?.turnId || st.activeTurnId || st.lastTurnId;
         if (turnId) {
-          await client.waitForTurn(tid, turnId, waitSec * 1000);
+          const snapshot = await client.waitForTurn(tid, turnId, waitSec * 1000);
           return {
             data: {
               responded: { id: responded.id, method: responded.method, result },
-              snapshot: client.getTurnSnapshot(tid, turnId),
+              snapshot,
             },
           };
         }
