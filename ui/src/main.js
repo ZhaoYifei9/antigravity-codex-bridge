@@ -11,12 +11,20 @@ const I18N = {
     connected: "Connected",
     disconnected: "Disconnected",
     refresh: "Refresh",
-    tabThreads: "Threads",
+    tabThreads: "Projects & Tasks",
     tabApprovals: "Approvals",
     tabSettings: "Settings & Quota",
-    searchPlaceholder: "Filter threads by title, cwd, or ID...",
+    searchPlaceholder: "Filter by project, task title, or ID...",
+    viewGrouped: "By Project",
+    viewFlat: "Timeline",
     showArchived: "Archived",
     activeOnly: "Active",
+    includeSubagents: "Subagents",
+    unassignedProject: "Other / Unassigned",
+    tasksUnit: "tasks",
+    subagentBadge: "subagent",
+    loadMore: "Load More",
+    loadingMore: "Loading...",
     loaded: "Loaded",
     running: "Running",
     inspect: "Inspect",
@@ -55,21 +63,29 @@ const I18N = {
     connected: "已连接",
     disconnected: "未连接",
     refresh: "刷新",
-    tabThreads: "会话列表",
+    tabThreads: "项目与任务",
     tabApprovals: "审批队列",
     tabSettings: "配置与额度",
-    searchPlaceholder: "按标题、目录或线程 ID 筛选...",
+    searchPlaceholder: "按项目名、目录、任务标题或 ID 筛选...",
+    viewGrouped: "按项目",
+    viewFlat: "时间线",
     showArchived: "已归档",
     activeOnly: "活跃中",
+    includeSubagents: "子代理",
+    unassignedProject: "其他 / 未指定目录",
+    tasksUnit: "个任务",
+    subagentBadge: "子代理",
+    loadMore: "加载更多会话",
+    loadingMore: "加载中...",
     loaded: "已加载",
     running: "运行中",
-    inspect: "查看详情",
+    inspect: "详情",
     hide: "收起",
-    compact: "压缩上下文",
+    compact: "压缩",
     interrupt: "打断",
     archive: "归档",
     unarchive: "取消归档",
-    openDesktop: "在桌面端打开",
+    openDesktop: "桌面端打开",
     noThreads: "暂无 Codex 会话。",
     noApprovals: "当前没有待审批请求。",
     approve: "批准",
@@ -98,12 +114,17 @@ const I18N = {
 const state = {
   lang: (navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en",
   tab: "threads",
+  viewMode: "grouped", // "grouped" | "flat"
   loading: true,
   busy: false,
+  loadingMore: false,
   archived: false,
+  includeSubagents: false,
   search: "",
   toast: null,
   data: null,
+  expandedProjects: new Set(),
+  _expandInitialized: false,
   inspectedThreadId: null,
   inspectedDetail: null,
   formModel: "",
@@ -123,6 +144,32 @@ function esc(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function shortenPath(p) {
+  if (!p) return "";
+  return String(p).replace(/^\/Users\/[^/]+/, "~").replace(/^\/home\/[^/]+/, "~");
+}
+
+function projectBasename(cwd) {
+  if (!cwd) return t("unassignedProject");
+  const normalized = String(cwd).replace(/[\\/]+$/, "");
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || normalized;
+}
+
+function formatRelativeTime(ts) {
+  if (!ts) return "";
+  const ms = ts > 1e12 ? ts : ts * 1000;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return state.lang === "zh" ? "刚刚" : "now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d`;
+  return new Date(ms).toLocaleDateString();
 }
 
 function setToast(message, kind = "ok") {
@@ -151,14 +198,75 @@ function syncFormFromData() {
   state.formEffort = cfg.model_reasoning_effort || cfg.modelReasoningEffort || "";
 }
 
-function applyOverview(payload) {
+function groupThreadsByProject(threads) {
+  const map = new Map();
+  for (const th of threads) {
+    const key = th.cwd || "__unassigned__";
+    let group = map.get(key);
+    if (!group) {
+      group = {
+        key,
+        cwd: th.cwd || null,
+        name: projectBasename(th.cwd),
+        displayPath: shortenPath(th.cwd),
+        threads: [],
+        latestAt: 0,
+        runningCount: 0,
+        loadedCount: 0,
+      };
+      map.set(key, group);
+    }
+    group.threads.push(th);
+    const ts = Number(th.updatedAt || th.createdAt || 0);
+    if (ts > group.latestAt) group.latestAt = ts;
+    if (th.liveStatus === "active" || Boolean(th.activeTurnId)) group.runningCount += 1;
+    if (th.isLoaded) group.loadedCount += 1;
+  }
+  const groups = Array.from(map.values());
+  groups.sort((a, b) => b.latestAt - a.latestAt);
+  for (const g of groups) {
+    g.threads.sort(
+      (a, b) => Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)
+    );
+  }
+  return groups;
+}
+
+function initDefaultExpanded(threads) {
+  if (state._expandInitialized) return;
+  const groups = groupThreadsByProject(threads);
+  const openCount = groups.length <= 5 ? groups.length : 3;
+  for (let i = 0; i < openCount; i++) {
+    state.expandedProjects.add(groups[i].key);
+  }
+  state._expandInitialized = true;
+}
+
+function applyOverview(payload, { append = false } = {}) {
   if (!payload || typeof payload !== "object") return;
-  state.data = payload;
+  if (append && state.data) {
+    const seen = new Set((state.data.threads || []).map((x) => x.id));
+    const merged = [...(state.data.threads || [])];
+    for (const th of payload.threads || []) {
+      if (!seen.has(th.id)) {
+        seen.add(th.id);
+        merged.push(th);
+      }
+    }
+    state.data = {
+      ...payload,
+      threads: merged,
+    };
+  } else {
+    state.data = payload;
+  }
+
   if (payload.initialTab && !state._tabInitialized) {
     state.tab = payload.initialTab;
     state._tabInitialized = true;
   }
   state.loading = false;
+  initDefaultExpanded(state.data.threads || []);
   syncFormFromData();
   render();
 }
@@ -186,12 +294,51 @@ async function refresh() {
   render();
   try {
     const overview = await callAppTool("codex_ui_overview", {
-      limit: 30,
+      limit: 50,
       archived: state.archived,
+      allProviders: true,
+      includeSubagents: state.includeSubagents,
     });
-    applyOverview(overview);
+    applyOverview(overview, { append: false });
   } catch (err) {
     state.loading = false;
+    setToast(err.message, "error");
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function loadMore() {
+  const cursor = state.data?.nextCursor;
+  if (!cursor || state.loadingMore) return;
+  state.loadingMore = true;
+  renderThreadsRegion();
+  try {
+    const overview = await callAppTool("codex_ui_overview", {
+      limit: 50,
+      cursor,
+      archived: state.archived,
+      allProviders: true,
+      includeSubagents: state.includeSubagents,
+    });
+    applyOverview(overview, { append: true });
+  } catch (err) {
+    setToast(err.message, "error");
+  } finally {
+    state.loadingMore = false;
+    render();
+  }
+}
+
+async function openProjectInDesktop(projectPath) {
+  if (!projectPath) return;
+  state.busy = true;
+  render();
+  try {
+    await callAppTool("codex_open_project", { path: projectPath });
+    setToast(`${t("openDesktop")}: ${projectBasename(projectPath)}`, "ok");
+  } catch (err) {
     setToast(err.message, "error");
   } finally {
     state.busy = false;
@@ -203,12 +350,12 @@ async function inspectThread(threadId) {
   if (state.inspectedThreadId === threadId) {
     state.inspectedThreadId = null;
     state.inspectedDetail = null;
-    render();
+    renderThreadsRegion();
     return;
   }
   state.inspectedThreadId = threadId;
   state.inspectedDetail = { loading: true };
-  render();
+  renderThreadsRegion();
   try {
     const detail = await callAppTool("codex_ui_thread_action", {
       action: "read",
@@ -218,7 +365,7 @@ async function inspectThread(threadId) {
   } catch (err) {
     state.inspectedDetail = { error: err.message };
   }
-  render();
+  renderThreadsRegion();
 }
 
 async function runThreadAction(action, threadId) {
@@ -227,6 +374,11 @@ async function runThreadAction(action, threadId) {
   try {
     await callAppTool("codex_ui_thread_action", { action, threadId });
     setToast(`${action}: ${t("actionDone")}`, "ok");
+    if (action === "openDesktop") {
+      state.busy = false;
+      render();
+      return;
+    }
     await refresh();
   } catch (err) {
     setToast(err.message, "error");
@@ -335,103 +487,182 @@ function renderQuotaSection() {
     </div>`;
 }
 
-function renderThreadsTab() {
+function renderInspectorDrawer(threadId) {
+  if (state.inspectedThreadId !== threadId) return "";
+  if (state.inspectedDetail?.loading) {
+    return `<div class="drawer"><div class="brand-sub">Loading...</div></div>`;
+  }
+  if (state.inspectedDetail?.error) {
+    return `<div class="drawer"><div class="toast error">${esc(state.inspectedDetail.error)}</div></div>`;
+  }
+  const turns = state.inspectedDetail?.turns || [];
+  return `
+    <div class="drawer">
+      ${
+        turns.length === 0
+          ? `<div class="brand-sub">No turns recorded yet.</div>`
+          : turns
+              .map((turn) => {
+                const items = (turn.items || [])
+                  .map((it) => {
+                    if (it.type === "userMessage") {
+                      return `<div><strong>User:</strong> ${esc(it.text)}</div>`;
+                    }
+                    if (it.type === "agentMessage") {
+                      return `<pre class="pre">${esc(it.text)}</pre>`;
+                    }
+                    if (it.type === "commandExecution") {
+                      return `<div class="mono" style="font-size:11px">$ ${esc(it.command)} (exit ${esc(it.exitCode)})</div>`;
+                    }
+                    if (it.type === "fileChange") {
+                      const files = (it.changes || []).map((c) => c.path).join(", ");
+                      return `<div class="mono" style="font-size:11px">Files: ${esc(files)}</div>`;
+                    }
+                    return `<div class="brand-sub">[${esc(it.type)}]</div>`;
+                  })
+                  .join("");
+                return `<div class="turn-box"><div class="card-meta"><span class="mono">${esc(turn.id)}</span><span>${esc(turn.status)}</span></div>${items}</div>`;
+              })
+              .join("")
+      }
+    </div>`;
+}
+
+function renderTaskRow(th, { showPath = false } = {}) {
+  const title = th.name || th.preview || th.id;
+  const isInspected = state.inspectedThreadId === th.id;
+  const isRunning = th.liveStatus === "active" || Boolean(th.activeTurnId);
+  const dotClass = isRunning ? "running" : th.isLoaded ? "loaded" : "";
+  const relTime = formatRelativeTime(th.updatedAt || th.createdAt);
+  const shortId = String(th.id || "").slice(0, 8);
+
+  return `
+    <div class="task-row">
+      <div class="task-main">
+        <div class="task-info" data-inspect="${esc(th.id)}">
+          <div class="task-title-line">
+            <span class="status-dot ${dotClass}" title="${esc(isRunning ? t("running") : th.isLoaded ? t("loaded") : "idle")}"></span>
+            <span class="task-title">${esc(title)}</span>
+            ${th.parentThreadId ? `<span class="badge">${esc(t("subagentBadge"))}</span>` : ""}
+          </div>
+          <div class="task-meta">
+            ${relTime ? `<span>${esc(relTime)}</span>` : ""}
+            ${th.model ? `<span>· ${esc(th.model)}</span>` : ""}
+            <span class="mono" title="${esc(th.id)}">· ${esc(shortId)}</span>
+            ${showPath && th.cwd ? `<span class="mono">· ${esc(shortenPath(th.cwd))}</span>` : ""}
+          </div>
+        </div>
+        <div class="task-actions">
+          <button class="btn sm" data-inspect="${esc(th.id)}">${esc(isInspected ? t("hide") : t("inspect"))}</button>
+          ${showPath && th.cwd ? `<button class="btn sm" data-thread-action="openDesktop" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("openDesktop"))}</button>` : ""}
+          <button class="btn sm" data-thread-action="compact" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("compact"))}</button>
+          ${isRunning ? `<button class="btn sm danger" data-thread-action="interrupt" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("interrupt"))}</button>` : ""}
+          <button class="btn sm" data-thread-action="${th.archived ? "unarchive" : "archive"}" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(th.archived ? t("unarchive") : t("archive"))}</button>
+        </div>
+      </div>
+      ${renderInspectorDrawer(th.id)}
+    </div>`;
+}
+
+function renderThreadsListContent() {
   const all = state.data?.threads || [];
   const q = state.search.trim().toLowerCase();
   const filtered = q
     ? all.filter((th) =>
-        [th.name, th.preview, th.cwd, th.id, th.model]
+        [th.name, th.preview, th.cwd, projectBasename(th.cwd), th.id, th.model]
           .filter(Boolean)
           .some((s) => String(s).toLowerCase().includes(q))
       )
     : all;
 
-  const toolbar = `
-    <div class="toolbar">
-      <input id="search-input" class="input search-input" type="text" placeholder="${esc(t("searchPlaceholder"))}" value="${esc(state.search)}" />
-      <button class="btn ${!state.archived ? "primary" : ""}" data-filter-archived="false">${esc(t("activeOnly"))}</button>
-      <button class="btn ${state.archived ? "primary" : ""}" data-filter-archived="true">${esc(t("showArchived"))}</button>
-    </div>`;
+  const loadMoreHtml = state.data?.nextCursor
+    ? `<div class="load-more-wrap">
+         <button id="load-more-btn" class="btn" ${state.loadingMore || state.busy ? "disabled" : ""}>
+           ${esc(state.loadingMore ? t("loadingMore") : t("loadMore"))}
+         </button>
+       </div>`
+    : "";
 
   if (filtered.length === 0) {
-    return `${toolbar}<div class="empty">${esc(t("noThreads"))}</div>`;
+    return `<div class="empty">${esc(t("noThreads"))}</div>${loadMoreHtml}`;
   }
 
-  const cards = filtered
-    .map((th) => {
-      const title = th.name || th.preview || th.id;
-      const isInspected = state.inspectedThreadId === th.id;
-      const isRunning = th.liveStatus === "active" || Boolean(th.activeTurnId);
-      let drawerHtml = "";
-      if (isInspected) {
-        if (state.inspectedDetail?.loading) {
-          drawerHtml = `<div class="drawer"><div class="brand-sub">Loading...</div></div>`;
-        } else if (state.inspectedDetail?.error) {
-          drawerHtml = `<div class="drawer"><div class="toast error">${esc(state.inspectedDetail.error)}</div></div>`;
-        } else {
-          const turns = state.inspectedDetail?.turns || [];
-          drawerHtml = `
-            <div class="drawer">
-              ${
-                turns.length === 0
-                  ? `<div class="brand-sub">No turns recorded yet.</div>`
-                  : turns
-                      .map((turn) => {
-                        const items = (turn.items || [])
-                          .map((it) => {
-                            if (it.type === "userMessage") {
-                              return `<div><strong>User:</strong> ${esc(it.text)}</div>`;
-                            }
-                            if (it.type === "agentMessage") {
-                              return `<pre class="pre">${esc(it.text)}</pre>`;
-                            }
-                            if (it.type === "commandExecution") {
-                              return `<div class="mono" style="font-size:11px">$ ${esc(it.command)} (exit ${esc(it.exitCode)})</div>`;
-                            }
-                            if (it.type === "fileChange") {
-                              const files = (it.changes || []).map((c) => c.path).join(", ");
-                              return `<div class="mono" style="font-size:11px">Files: ${esc(files)}</div>`;
-                            }
-                            return `<div class="brand-sub">[${esc(it.type)}]</div>`;
-                          })
-                          .join("");
-                        return `<div class="turn-box"><div class="card-meta"><span class="mono">${esc(turn.id)}</span><span>${esc(turn.status)}</span></div>${items}</div>`;
-                      })
-                      .join("")
-              }
-            </div>`;
-        }
-      }
+  if (state.viewMode === "flat") {
+    return `
+      <div class="project-group">
+        <div class="task-list" style="border-top:none">
+          ${filtered.map((th) => renderTaskRow(th, { showPath: true })).join("")}
+        </div>
+      </div>
+      ${loadMoreHtml}`;
+  }
 
+  const groups = groupThreadsByProject(filtered);
+  const folderSvg = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>`;
+
+  const groupCards = groups
+    .map((g) => {
+      const isOpen = Boolean(q) || state.expandedProjects.has(g.key);
       return `
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <div class="card-title">${esc(title)}</div>
-              <div class="card-meta">
-                <span class="mono">${esc(th.id)}</span>
-                ${th.model ? `<span>· ${esc(th.model)}</span>` : ""}
-                ${th.cwd ? `<span class="mono">· ${esc(th.cwd)}</span>` : ""}
+        <div class="project-group">
+          <div class="project-header" data-toggle-project="${esc(g.key)}">
+            <div class="project-left">
+              <span class="project-chevron">${isOpen ? "▾" : "▸"}</span>
+              <span class="project-folder">${folderSvg}</span>
+              <div class="project-titles">
+                <span class="project-name">${esc(g.name)}</span>
+                ${g.displayPath ? `<span class="project-path mono" title="${esc(g.cwd)}">${esc(g.displayPath)}</span>` : ""}
               </div>
             </div>
-            <div style="display:flex;gap:5px;flex-wrap:wrap">
-              ${isRunning ? `<span class="pill warn"><span class="dot"></span>${esc(t("running"))}</span>` : ""}
-              ${th.isLoaded ? `<span class="pill ok">${esc(t("loaded"))}</span>` : ""}
+            <div class="project-right">
+              ${g.runningCount > 0 ? `<span class="pill warn"><span class="dot"></span>${g.runningCount}</span>` : ""}
+              ${g.loadedCount > 0 ? `<span class="pill ok">${esc(t("loaded"))} ${g.loadedCount}</span>` : ""}
+              <span class="badge">${g.threads.length}</span>
+              ${
+                g.cwd
+                  ? `<button class="btn sm" data-open-project="${esc(g.cwd)}" ${state.busy ? "disabled" : ""}>${esc(t("openDesktop"))}</button>`
+                  : ""
+              }
             </div>
           </div>
-          <div class="card-actions">
-            <button class="btn sm" data-inspect="${esc(th.id)}">${esc(isInspected ? t("hide") : t("inspect"))}</button>
-            ${th.cwd ? `<button class="btn sm" data-thread-action="openDesktop" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("openDesktop"))}</button>` : ""}
-            <button class="btn sm" data-thread-action="compact" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("compact"))}</button>
-            ${isRunning ? `<button class="btn sm danger" data-thread-action="interrupt" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("interrupt"))}</button>` : ""}
-            <button class="btn sm" data-thread-action="${th.archived ? "unarchive" : "archive"}" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(th.archived ? t("unarchive") : t("archive"))}</button>
-          </div>
-          ${drawerHtml}
+          ${
+            isOpen
+              ? `<div class="task-list">${g.threads.map((th) => renderTaskRow(th, { showPath: false })).join("")}</div>`
+              : ""
+          }
         </div>`;
     })
     .join("");
 
-  return `${toolbar}<div class="grid">${cards}</div>`;
+  return `<div class="grid">${groupCards}</div>${loadMoreHtml}`;
+}
+
+function renderThreadsTab() {
+  const toolbar = `
+    <div class="toolbar">
+      <input id="search-input" class="input search-input" type="text" placeholder="${esc(t("searchPlaceholder"))}" value="${esc(state.search)}" />
+      <div class="seg">
+        <button class="seg-btn ${state.viewMode === "grouped" ? "active" : ""}" data-view-mode="grouped">${esc(t("viewGrouped"))}</button>
+        <button class="seg-btn ${state.viewMode === "flat" ? "active" : ""}" data-view-mode="flat">${esc(t("viewFlat"))}</button>
+      </div>
+      <div class="seg">
+        <button class="seg-btn ${!state.archived ? "active" : ""}" data-filter-archived="false">${esc(t("activeOnly"))}</button>
+        <button class="seg-btn ${state.archived ? "active" : ""}" data-filter-archived="true">${esc(t("showArchived"))}</button>
+      </div>
+      <button class="btn sm ${state.includeSubagents ? "primary" : ""}" id="toggle-subagents-btn" ${state.busy ? "disabled" : ""}>${esc(t("includeSubagents"))}</button>
+    </div>`;
+
+  return `${toolbar}<div id="threads-list-region">${renderThreadsListContent()}</div>`;
+}
+
+function renderThreadsRegion() {
+  const region = document.getElementById("threads-list-region");
+  if (!region) {
+    render();
+    return;
+  }
+  region.innerHTML = renderThreadsListContent();
+  bindThreadsRegionEvents(region);
 }
 
 const DECISION_REQUESTS = new Set([
@@ -574,6 +805,8 @@ function renderSettingsTab() {
     </div>`;
 }
 
+const BRAND_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="20" height="20"><g fill="none" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"><path d="M62 42 82 22h13l11 11v13L77 75H63l-6-6" stroke="#6948EB"/><path d="M66 86 46 106H33L22 95V82l29-29h14l6 6" stroke="#A24BDB"/></g></svg>`;
+
 function render() {
   const root = document.getElementById("app");
   if (!root) return;
@@ -583,6 +816,7 @@ function render() {
   const version = state.data?.daemon?.appServerVersion || state.data?.daemon?.cliVersion || "";
   const approvalCount = (state.data?.pendingApprovals || []).length;
   const threadCount = (state.data?.threads || []).length;
+  const hasMore = Boolean(state.data?.nextCursor);
 
   let bodyHtml = "";
   if (state.loading && !state.data) {
@@ -599,7 +833,7 @@ function render() {
     <div class="shell">
       <div class="topbar">
         <div class="brand">
-          <div class="brand-icon">CB</div>
+          <div class="brand-icon">${BRAND_LOGO_SVG}</div>
           <div>
             <div class="brand-title">${esc(t("title"))}</div>
             <div class="brand-sub">${esc(t("subtitle"))}${version ? ` · v${esc(version)}` : ""}</div>
@@ -620,7 +854,7 @@ function render() {
 
       <div class="tabs">
         <button class="tab-btn ${state.tab === "threads" ? "active" : ""}" data-tab="threads">
-          ${esc(t("tabThreads"))} <span class="badge">${threadCount}</span>
+          ${esc(t("tabThreads"))} <span class="badge">${threadCount}${hasMore ? "+" : ""}</span>
         </button>
         <button class="tab-btn ${state.tab === "approvals" ? "active" : ""}" data-tab="approvals">
           ${esc(t("tabApprovals"))} <span class="badge ${approvalCount > 0 ? "alert" : ""}">${approvalCount}</span>
@@ -634,6 +868,43 @@ function render() {
     </div>`;
 
   bindEvents(root);
+}
+
+function bindThreadsRegionEvents(container) {
+  container.querySelectorAll("[data-toggle-project]").forEach((hdr) => {
+    hdr.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      const key = hdr.getAttribute("data-toggle-project");
+      if (state.expandedProjects.has(key)) {
+        state.expandedProjects.delete(key);
+      } else {
+        state.expandedProjects.add(key);
+      }
+      renderThreadsRegion();
+    });
+  });
+
+  container.querySelectorAll("[data-open-project]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openProjectInDesktop(btn.getAttribute("data-open-project"));
+    });
+  });
+
+  container.querySelectorAll("[data-inspect]").forEach((el) => {
+    el.addEventListener("click", () => inspectThread(el.getAttribute("data-inspect")));
+  });
+
+  container.querySelectorAll("[data-thread-action]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      runThreadAction(
+        btn.getAttribute("data-thread-action"),
+        btn.getAttribute("data-tid")
+      );
+    });
+  });
+
+  container.querySelector("#load-more-btn")?.addEventListener("click", () => loadMore());
 }
 
 function bindEvents(root) {
@@ -652,41 +923,55 @@ function bindEvents(root) {
 
   const searchInput = root.querySelector("#search-input");
   if (searchInput) {
-    searchInput.addEventListener("input", (e) => {
+    let composing = false;
+    searchInput.addEventListener("compositionstart", () => {
+      composing = true;
+    });
+    searchInput.addEventListener("compositionend", (e) => {
+      composing = false;
       state.search = e.target.value;
-      render();
-      const el = document.getElementById("search-input");
-      if (el) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-      }
+      renderThreadsRegion();
+    });
+    searchInput.addEventListener("input", (e) => {
+      if (composing || e.isComposing) return;
+      state.search = e.target.value;
+      renderThreadsRegion();
     });
   }
+
+  root.querySelectorAll("[data-view-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.getAttribute("data-view-mode");
+      if (next !== state.viewMode) {
+        state.viewMode = next;
+        render();
+      }
+    });
+  });
 
   root.querySelectorAll("[data-filter-archived]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.getAttribute("data-filter-archived") === "true";
       if (next !== state.archived) {
         state.archived = next;
+        state._expandInitialized = false;
+        state.expandedProjects.clear();
         refresh();
       }
     });
   });
 
-  root.querySelectorAll("[data-inspect]").forEach((btn) => {
-    btn.addEventListener("click", () => inspectThread(btn.getAttribute("data-inspect")));
+  root.querySelector("#toggle-subagents-btn")?.addEventListener("click", () => {
+    state.includeSubagents = !state.includeSubagents;
+    refresh();
   });
 
-  root.querySelectorAll("[data-thread-action]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      runThreadAction(
-        btn.getAttribute("data-thread-action"),
-        btn.getAttribute("data-tid")
-      );
-    });
-  });
+  const threadsRegion = root.querySelector("#threads-list-region");
+  if (threadsRegion) {
+    bindThreadsRegionEvents(threadsRegion);
+  }
 
-  const approvalEpoch = (el) => el.dataset.epoch === "" ? undefined : Number(el.dataset.epoch);
+  const approvalEpoch = (el) => (el.dataset.epoch === "" ? undefined : Number(el.dataset.epoch));
   root.querySelectorAll("[data-decision]").forEach((btn) => {
     btn.addEventListener("click", () => {
       respondApproval(btn.dataset.requestId, approvalEpoch(btn), { decision: btn.dataset.decision });

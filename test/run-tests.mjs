@@ -683,3 +683,34 @@ it("archives turn telemetry to JSONL on disk and returns compact snapshots by de
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+it("groups threads into a two-level Project -> Task hierarchy and updates only the list region during search", () => {
+  const ui = fs.readFileSync(new URL("../ui/src/main.js", import.meta.url), "utf8")
+    .replace(/^import [\s\S]+? from "@modelcontextprotocol\/ext-apps";/, "")
+    .replace(/boot\(\);\s*$/, "");
+  const sandbox = { navigator: { language: "zh-CN" }, App: class {} };
+  const { groups, html } = vm.runInNewContext(ui + `
+    state.data = {
+      threads: [
+        { id: "t1", name: "Task A", cwd: "/Users/me/dev/alpha", updatedAt: 200 },
+        { id: "t2", name: "Task B", cwd: "/Users/me/dev/beta", updatedAt: 300 },
+        { id: "t3", name: "Task C", cwd: "/Users/me/dev/alpha", updatedAt: 100 },
+      ],
+      nextCursor: "cur_2",
+    };
+    initDefaultExpanded(state.data.threads);
+    const groups = groupThreadsByProject(state.data.threads);
+    const html = renderThreadsTab();
+    ({ groups, html });
+  `, sandbox);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].name, "beta");
+  assert.equal(groups[1].name, "alpha");
+  assert.equal(groups[1].threads.length, 2);
+  assert.match(html, /id="threads-list-region"/);
+  assert.match(html, /data-toggle-project=/);
+  assert.match(html, /data-open-project="\/Users\/me\/dev\/alpha"/);
+  assert.match(html, /id="load-more-btn"/);
+  assert.match(ui, /compositionstart/);
+  assert.match(ui, /compositionend/);
+});

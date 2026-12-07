@@ -17,6 +17,18 @@ const LEGACY_DECISIONS = {
   cancel: "abort",
 };
 const STANDARD_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const ALL_THREAD_SOURCE_KINDS = [
+  "cli",
+  "vscode",
+  "exec",
+  "appServer",
+  "subAgent",
+  "subAgentReview",
+  "subAgentCompact",
+  "subAgentThreadSpawn",
+  "subAgentOther",
+  "unknown",
+];
 
 const APP_ONLY_META = {
   ui: { visibility: ["app"] },
@@ -105,6 +117,14 @@ export const TOOLS = [
         archived: {
           type: "boolean",
           description: "True for archived threads only; false/omitted for active threads.",
+        },
+        allProviders: {
+          type: "boolean",
+          description: "Include threads across all model providers (default true; passes modelProviders=[]).",
+        },
+        includeSubagents: {
+          type: "boolean",
+          description: "Include subagent and non-interactive threads in addition to interactive sessions (default false).",
         },
         limit: { type: "number", description: "Page size (default 20)." },
         cursor: { type: "string", description: "Pagination cursor from a previous call." },
@@ -461,7 +481,10 @@ export const TOOLS = [
       type: "object",
       properties: {
         limit: { type: "number" },
+        cursor: { type: "string" },
         archived: { type: "boolean" },
+        allProviders: { type: "boolean" },
+        includeSubagents: { type: "boolean" },
       },
     },
   },
@@ -530,7 +553,10 @@ async function safeRpc(client, method, params) {
   }
 }
 
-async function buildUiOverview(client, { limit = 25, archived = false } = {}) {
+async function buildUiOverview(
+  client,
+  { limit = 50, cursor = null, archived = false, allProviders = true, includeSubagents = false } = {}
+) {
   let connectionError = null;
   try {
     await client.ensureConnected({ autoStart: true });
@@ -548,6 +574,7 @@ async function buildUiOverview(client, { limit = 25, archived = false } = {}) {
       socketPath: client.socketPath,
       daemon,
       threads: [],
+      nextCursor: null,
       loadedThreadIds: [],
       pendingApprovals: [],
       models: [],
@@ -557,13 +584,18 @@ async function buildUiOverview(client, { limit = 25, archived = false } = {}) {
     };
   }
 
+  const threadListParams = { limit, archived };
+  if (allProviders !== false) threadListParams.modelProviders = [];
+  if (includeSubagents) threadListParams.sourceKinds = ALL_THREAD_SOURCE_KINDS;
+  if (cursor) threadListParams.cursor = cursor;
+
   const [accountRes, rateRes, configRes, modelsRes, threadsRes, loadedRes] =
     await Promise.all([
       safeRpc(client, "account/read", { refreshToken: false }),
       safeRpc(client, "account/rateLimits/read", undefined),
       safeRpc(client, "config/read", { includeLayers: false }),
       safeRpc(client, "model/list", { limit: 50, includeHidden: false }),
-      safeRpc(client, "thread/list", { limit, archived }),
+      safeRpc(client, "thread/list", threadListParams),
       safeRpc(client, "thread/loaded/list", {}),
     ]);
 
@@ -614,6 +646,7 @@ async function buildUiOverview(client, { limit = 25, archived = false } = {}) {
     config: configRes.ok ? configRes.data?.config || configRes.data : null,
     models,
     threads,
+    nextCursor: threadsRes.data?.nextCursor ?? null,
     loadedThreadIds: loadedIds,
     pendingApprovals: client.getPendingApprovals(),
   };
@@ -825,7 +858,7 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
   validateToolArgs(name, args);
   switch (name) {
     case "codex_control_center": {
-      const overview = await buildUiOverview(client, { limit: 25 });
+      const overview = await buildUiOverview(client, { limit: 50, allProviders: true });
       const payload = {
         ...overview,
         initialTab: args.tab || "threads",
@@ -841,8 +874,11 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
 
     case "codex_ui_overview": {
       const data = await buildUiOverview(client, {
-        limit: args.limit ?? 25,
+        limit: args.limit ?? 50,
+        cursor: args.cursor || null,
         archived: Boolean(args.archived),
+        allProviders: args.allProviders !== false,
+        includeSubagents: Boolean(args.includeSubagents),
       });
       return { data, structuredContent: data };
     }
@@ -975,6 +1011,8 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         return { data: await client.request("thread/loaded/list", params) };
       }
       const params = { limit: args.limit ?? 20 };
+      if (args.allProviders !== false) params.modelProviders = [];
+      if (args.includeSubagents) params.sourceKinds = ALL_THREAD_SOURCE_KINDS;
       if (args.cwd) params.cwd = args.cwd;
       if (args.searchTerm) params.searchTerm = args.searchTerm;
       if (args.archived !== undefined) params.archived = args.archived;
