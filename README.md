@@ -68,7 +68,7 @@ git clone https://github.com/ZhaoYifei9/antigravity-codex-bridge.git `
 ### Updating & Uninstalling
 
 ```bash
-# Update to latest main (no Antigravity restart required)
+# Update to latest master (no Antigravity restart required)
 git -C ~/.gemini/config/plugins/antigravity-codex-bridge pull --ff-only
 
 # Uninstall (or disable/uninstall directly from Antigravity's Plugins page)
