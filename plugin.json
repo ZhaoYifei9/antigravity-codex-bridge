@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-codex-bridge",
+  "displayName": "Codex Bridge",
+  "version": "1.0.0",
+  "description": "Unified Antigravity plugin for OpenAI Codex over the official app-server protocol: shared local daemon & stdio modes, Git worktree threads, mid-turn steering, interactive approvals, code review, and a built-in Control Center sidebar UI.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Codex Bridge Control Center to inspect threads, approvals, and account quota",
+    "Create a Git worktree Codex thread to implement and test a feature in isolation",
+    "List my active Codex daemon threads and review uncommitted changes"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "name": "antigravity-codex-bridge",
+  "version": "1.0.0",
+  "description": "Unified Antigravity plugin bridging the official Codex App-Server protocol (shared daemon & stdio) with MCP tools, Git worktree threads, approvals, and an interactive Control Center UI.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "test:unit": "node --test test/run-tests.mjs",
+    "test": "npm run test:unit"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "esbuild": "^0.25.0"
+  }
+}

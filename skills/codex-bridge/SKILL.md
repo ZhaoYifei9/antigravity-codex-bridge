@@ -1,0 +1,58 @@
+---
+name: codex-bridge
+description: >-
+  Control OpenAI Codex via the antigravity-codex-bridge MCP connector over the
+  official Codex App-Server protocol (shared local daemon or stdio). Use when
+  delegating work to Codex, managing shared Codex Desktop/CLI threads, creating
+  isolated Git worktree threads, steering or interrupting active turns, running
+  code reviews, handling approvals, or opening the Codex Bridge Control Center.
+---
+
+# Codex Bridge Skill
+
+`antigravity-codex-bridge` connects Antigravity directly to your local shared
+`codex app-server daemon` (auto-starting it when needed) so threads created or
+controlled here stay synced with Codex CLI (`codex agents` / `codex --remote`)
+and the Codex Desktop app.
+
+## Recommended Workflow
+
+1. **Inspect state or open the Control Center**:
+   - Call `codex_status` to check daemon connectivity, auth state, account quota,
+     and pending approvals.
+   - Call `codex_control_center` when the user wants a visual overview of
+     threads, approvals, `~/.codex/config.toml` model/effort defaults, or quota
+     bars.
+2. **Choose the right thread creation strategy**:
+   - **Existing shared thread**: Call `codex_list_threads` (optionally
+     `loadedOnly: true`, `cwd`, `searchTerm`, or `parentThreadId`) and
+     `codex_read_thread` (`mode: "summary" | "metadata" | "turns" | "items"`)
+     before resuming.
+   - **New thread in an existing directory**: Call `codex_start_thread` with
+     explicit `cwd`, `sandbox`, and `approvalPolicy`.
+   - **Isolated parallel coding**: Prefer `codex_create_worktree_thread` so
+     Codex works inside a locked Git worktree without colliding with the user's
+     active working tree.
+3. **Run, monitor, steer, or interrupt turns**:
+   - Use `codex_send_turn` (`wait: true` for normal tasks, `wait: false` for
+     long background tasks). Supports `localImages`, JSON Schema `outputSchema`,
+     and `effort`.
+   - Use `codex_poll_thread` (`waitSec` optional) to monitor in-progress turns.
+   - Use `codex_steer_turn` to inject mid-turn course corrections without
+     restarting.
+   - Use `codex_interrupt_turn` to stop an active turn.
+   - Use `codex_review` for structured reviews (`uncommittedChanges`,
+     `baseBranch`, `commit`, or `custom`).
+   - Watch `contextUsage.warning`: when utilization reaches `>= 80%`, suggest
+     `codex_manage_thread` with `action: "compact"` or `action: "fork"`.
+4. **Approvals & safety**:
+   - When `status === "waiting_approval"` or `pendingApprovals` is non-empty,
+     inspect every requested command, file patch, or question carefully.
+   - Never approve destructive or out-of-scope operations (`rm -rf`, force push,
+     credential exfiltration, unexpected external network writes) without asking
+     the user first.
+   - Respond via `codex_respond_approval` (`action: "respond"`), optionally with
+     `waitSec` to continue awaiting completion.
+5. **Advanced RPCs**:
+   - Use `codex_rpc` to call any other official `codex app-server` method
+     directly (e.g., `skills/list`, `config/read`, `thread/goal/get`).
