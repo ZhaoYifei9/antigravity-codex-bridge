@@ -14,6 +14,7 @@
 - **可选独立子进程模式（`stdio` 模式）**：设置 `CODEX_BRIDGE_MODE=stdio`（或 `CODEX_BRIDGE_STDIO_FALLBACK=1`）即可按独立 `codex app-server --listen stdio://` 进程运行。
 - **全生命周期控制**：支持一键创建隔离 Git Worktree 线程（`codex_create_worktree_thread`）、无损不唤醒读历史、多图输入（`localImages`）、结构化输出（`outputSchema`）、中途纠偏（`turn/steer`）、随时打断（`turn/interrupt`）、代码审查（`review/start`）、上下文压缩（`compact`）、线程分叉（`fork`）、历史回退（`revert`）、双向审批队列，以及按需开启的底层 `codex_rpc` 直通。
 - **内置 Antigravity 侧边栏控制台（MCP App）**：安装后自动出现在左侧栏（`global`）与侧边面板（`aux_pane`），支持 **Codex 同款「一级项目 → 二级任务」树形视图、中文输入法友好搜索、全部 Provider + 子代理切换 + 分页加载、一键审批队列、双向同步 `~/.codex/config.toml` 模型/推理强度、账号实时额度进度条**，UI 通信走 `visibility: ["app"]` 专用工具，零模型上下文消耗。
+- **内置主从协作规则（`rules/AGENTS.md`）**：启用插件即自动生效——Antigravity 默认负责方案制定、代码 diff 审阅与需求验收，实质编码任务自动派发给 Codex 执行并闭环验证（禁用插件即自动关闭）。
 
 ## 架构与工作流
 

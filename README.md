@@ -13,6 +13,7 @@ Unlike single-mode wrappers, **Antigravity Codex Bridge** combines:
 - **Optional Isolated Subprocess (`stdio` mode)** — Set `CODEX_BRIDGE_MODE=stdio` (or `CODEX_BRIDGE_STDIO_FALLBACK=1`) to run an isolated `codex app-server --listen stdio://` child process.
 - **Full Thread, Worktree, Turn & Approval Control** — Git worktree thread launching, non-resuming paginated reads, mid-turn steering (`turn/steer`), interruption (`turn/interrupt`), code review (`review/start`), multimodal `localImages`, JSON Schema `outputSchema`, `fork` / `compact` / `revert` / `archive`, bidirectional approval handling, and an opt-in raw `codex_rpc` escape hatch.
 - **Built-in Antigravity MCP App Control Center** — Automatically appears in both the **Left Sidebar** (`global`) and **Side Pane** (`aux_pane`) upon installation: Codex-style two-level **Project → Task** hierarchy, IME-safe search, all-provider & subagent filters, cursor pagination, one-click approval queue, bidirectional `~/.codex/config.toml` model & reasoning-effort settings, and live account quota bars — powered by `visibility: ["app"]` tools that consume zero model context.
+- **Built-in Planner/Executor Rule (`rules/AGENTS.md`)** — Ships with an always-on collaboration rule (active while the plugin is enabled) so Antigravity automatically designs, dispatches substantial coding tasks to Codex, and verifies diffs/tests before reporting back.
 
 ## Architecture
 
