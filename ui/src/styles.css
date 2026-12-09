@@ -250,7 +250,7 @@ html, body {
   flex-wrap: wrap;
 }
 
-.input, .select {
+.input {
   background: var(--bg-2);
   color: var(--fg);
   border: 1px solid var(--border);
@@ -261,8 +261,110 @@ html, body {
   outline: none;
 }
 
-.input:focus, .select:focus {
+.input:focus {
   border-color: var(--accent);
+}
+
+.custom-select {
+  position: relative;
+}
+
+.select-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+}
+
+#model-select-value, .model-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.select-arrow {
+  flex: 0 0 7px;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 0.12s ease;
+}
+
+.select-trigger[aria-expanded="true"] .select-arrow {
+  transform: rotate(225deg);
+}
+
+.select-menu {
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 4px);
+  inset-inline: 0;
+  max-height: min(280px, 50vh);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 18%);
+}
+
+.select-option {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.select-option:hover {
+  background: var(--bg-3);
+}
+
+.model-detail {
+  display: block;
+  color: var(--fg-2);
+  font-size: 11px;
+}
+
+.model-star {
+  color: var(--warn);
+}
+
+.effort-pills, .approval-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.btn.choice-pill {
+  max-width: 100%;
+  border-radius: 999px;
+  overflow-wrap: anywhere;
+}
+
+.select-option[aria-pressed="true"], .btn.choice-pill[aria-pressed="true"] {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+.btn.choice-pill[aria-pressed="true"] {
+  border-color: var(--accent);
+}
+
+.select-trigger:focus-visible, .select-option:focus-visible, .choice-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .search-input {
@@ -384,7 +486,7 @@ html, body {
   gap: 5px;
 }
 
-.field label {
+.field label, .field-label {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--fg-2);

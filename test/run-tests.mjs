@@ -646,6 +646,128 @@ it("renders only the controls appropriate for each approval request", () => {
   assert.doesNotMatch(unknown, /<button|data-answer-form/);
 });
 
+it("fills only the matching approval input when a DOM preset pill is clicked", () => {
+  const first = { value: "keep" };
+  const second = { value: "", focus() { this.focused = true; } };
+  const option = {
+    dataset: { answerOption: 'Yes "now" <please>' },
+    closest: (selector) => {
+      assert.equal(selector, ".field");
+      return { querySelector: () => second };
+    },
+    addEventListener(type, callback) { this[type] = callback; },
+  };
+  const root = { querySelectorAll: (selector) => selector === "[data-answer-option]" ? [option] : [] };
+  const html = vm.runInNewContext(loadUiSource() + `
+    bindApprovalEvents(root);
+    renderApprovalControls({
+      id: 1, epoch: 2, method: "item/tool/requestUserInput",
+      params: { questions: [{ id: "first" }, { id: "second", options: [{ label }] }] },
+    }, 0);
+  `, { navigator: { language: "en" }, App: class {}, root, label: option.dataset.answerOption });
+  assert.doesNotMatch(html, /<datalist|\blist=/i);
+  assert.match(html, /type="button"[^>]*data-answer-option="Yes &quot;now&quot; &lt;please&gt;"/);
+  option.click();
+  assert.equal(first.value, "keep");
+  assert.equal(second.value, option.dataset.answerOption);
+  assert.equal(second.focused, true);
+});
+
+it("renders and updates the default model and reasoning effort with DOM buttons", () => {
+  const element = (dataset = {}) => ({
+    dataset,
+    addEventListener(type, callback) { this[type] = callback; },
+    setAttribute(name, value) { this[name] = value; },
+    focus() { this.focused = true; },
+  });
+  const trigger = element();
+  const menu = { hidden: true };
+  const model = element({ modelOption: "quick" });
+  const custom = element({ modelOption: "__custom__" });
+  const customInput = element();
+  const low = element({ effortOption: "low" });
+  const modelDefault = element({ effortOption: "" });
+  const component = {
+    querySelector: (selector) => ({ ".select-menu": menu, ".select-trigger": trigger })[selector],
+    querySelectorAll: () => [model, custom],
+    contains: (target) => [trigger, menu, model, custom].includes(target),
+  };
+  const root = {
+    querySelector: (selector) => ({
+      "#model-select": component, "#model-select-trigger": trigger, "#custom-model-input": customInput,
+    })[selector],
+    querySelectorAll: (selector) => selector === "[data-effort-option]" ? [modelDefault, low] : [],
+  };
+  const events = new Map();
+  const document = {
+    getElementById: (id) => ({ app: root, "model-select": component })[id],
+    addEventListener: (type, callback) => events.set(type, callback),
+  };
+  const ui = vm.runInNewContext(loadUiSource() + `
+    state.tab = "settings";
+    state.data = { models: [
+      { id: "deep-id", model: "deep", displayName: "Deep", isDefault: true,
+        supportedReasoningEfforts: ["low", "high"] },
+      { id: "quick-id", model: "quick", displayName: "Quick", description: "Fast",
+        supportedReasoningEfforts: ["low"] },
+    ] };
+    state.formModel = "deep-id";
+    state.formEffort = "high";
+    bindSettingsEvents(root);
+    bindModelMenuDismissal();
+    ({ state, renderSettingsTab });
+  `, { navigator: { language: "en" }, App: class {}, root, document });
+  const html = ui.renderSettingsTab();
+  assert.doesNotMatch(html, /<select\b|<datalist\b/i);
+  assert.match(html, /class="custom-select"/);
+  assert.match(html, /class="select-menu"[^>]* hidden/);
+  assert.match(html, /id="model-select-value">Deep</);
+  assert.match(html, /Deep <span class="model-star">★/);
+  assert.match(html, /quick · Fast/);
+  assert.match(html, /\(Codex Default\)/);
+  assert.match(html, /class="effort-pills"/);
+  assert.match(html, /data-effort-option="high"\s+aria-pressed="true"/);
+
+  trigger.click();
+  assert.equal(menu.hidden, false);
+  assert.equal(trigger["aria-expanded"], "true");
+  events.get("click")({ target: trigger });
+  assert.equal(menu.hidden, false);
+  events.get("click")({ target: {} });
+  assert.equal(menu.hidden, true);
+  trigger.click();
+  let handled = false;
+  events.get("keydown")({ key: "Escape", preventDefault() { handled = true; } });
+  assert.equal(menu.hidden, true);
+  assert.equal(trigger["aria-expanded"], "false");
+  assert.equal(trigger.focused, true);
+  assert.equal(handled, true);
+
+  trigger.click();
+  model.click();
+  assert.equal(menu.hidden, true);
+  assert.equal(ui.state.formModel, "quick");
+  assert.equal(ui.state.formEffort, "");
+  assert.equal(ui.state.settingsDirty, true);
+  assert.match(root.innerHTML, /id="model-select-value">Quick</);
+  assert.match(root.innerHTML, /data-effort-option=""\s+aria-pressed="true">\(Model Default\)/);
+  assert.doesNotMatch(root.innerHTML, /data-effort-option="high"/);
+
+  ui.state.settingsDirty = false;
+  low.click();
+  assert.equal(ui.state.formEffort, "low");
+  assert.equal(ui.state.settingsDirty, true);
+  assert.equal(low["aria-pressed"], "true");
+  assert.equal(modelDefault["aria-pressed"], "false");
+
+  custom.click();
+  assert.equal(ui.state.formModel, "__custom__");
+  assert.equal(ui.state.formEffort, "low", "keep a still supported effort");
+  assert.match(root.innerHTML, /id="model-select-value">Custom\.\.\.</);
+  assert.match(root.innerHTML, /id="custom-model-input"/);
+  assert.equal(customInput.focused, true);
+});
+
 it("archives turn telemetry to JSONL on disk and returns compact snapshots by default with verbose opt-in", () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-bridge-telemetry-"));
   try {
@@ -1039,11 +1161,14 @@ it("silently refreshes cached UI on entry, focus and visibility without resettin
   ui.state.formModel = "__custom__";
   ui.state.formCustomModel = "unsaved-model";
   ui.state.formEffort = "high";
+  const settingsMenu = { hidden: false };
+  nodes["model-select"] = { querySelector: () => settingsMenu };
   overview = { ...overview, config: { model: "saved-model" }, pendingApprovals: [{ id: 1 }],
     rateLimits: { primary: { usedPercent: 25 } } };
   now += 3000;
   await events.get("focus")();
   assert.equal(fullRenders, rendersAtBoot);
+  assert.equal(settingsMenu.hidden, false, "silent refresh leaves the open menu alone");
   assert.equal(ui.state.formCustomModel, "unsaved-model");
   assert.equal(ui.state.formEffort, "high");
   assert.match(nodes["quota-region"].innerHTML, /75%/);

@@ -1020,10 +1020,11 @@ function renderApprovalControls(req, index) {
         <label for="${id}">${label}</label>
         <input class="input" id="${id}" name="${esc(question.id)}"
           type="${question.isSecret ? "password" : "text"}" autocomplete="off" required
-          ${!question.isSecret && options.length ? `list="${id}-options"` : ""} ${disabled} />
-        ${!question.isSecret && options.length ? `<datalist id="${id}-options">
-          ${options.map((option) => `<option value="${esc(option.label)}" label="${esc(option.description)}"></option>`).join("")}
-        </datalist>` : ""}
+          ${disabled} />
+        ${options.length ? `<div class="approval-options">
+          ${options.map((option) => `<button type="button" class="btn sm choice-pill"
+            data-answer-option="${esc(option.label)}" title="${esc(option.description)}" ${disabled}>${esc(option.label)}</button>`).join("")}
+        </div>` : ""}
       </div>`;
     }).join("");
     return `<form class="form-grid" data-answer-form ${requestAttrs}>
@@ -1071,33 +1072,40 @@ function renderApprovalsTab() {
     .join("")}</div>`;
 }
 
+function findSettingsModel(value) {
+  return (state.data?.models || []).find((m) => m.id === value || m.model === value);
+}
+
+function settingsEfforts(value) {
+  const model = value
+    ? findSettingsModel(value)
+    : (state.data?.models || []).find((m) => m.isDefault);
+  return model?.supportedReasoningEfforts ?? ["low", "medium", "high", "xhigh"];
+}
+
 function renderSettingsTab() {
   const models = state.data?.models || [];
-  const selectedModelObj = models.find(
-    (m) => m.id === state.formModel || m.model === state.formModel
-  );
-  const efforts =
-    selectedModelObj?.supportedReasoningEfforts?.length > 0
-      ? selectedModelObj.supportedReasoningEfforts
-      : ["low", "medium", "high", "xhigh"];
-
+  const selectedModel = state.formModel && findSettingsModel(state.formModel);
+  const modelLabel = state.formModel === "__custom__" ? "Custom..."
+    : selectedModel?.displayName || state.formModel || "(Codex Default)";
+  const modelOption = (value, label, selected, detail = "", isDefault = false) =>
+    `<button type="button" class="select-option" data-model-option="${esc(value)}" aria-pressed="${selected}">
+      <span>${esc(label)}${isDefault ? ' <span class="model-star">★</span>' : ""}</span>
+      ${detail ? `<span class="model-detail" title="${esc(detail)}">${esc(detail)}</span>` : ""}
+    </button>`;
   const modelOptions = [
-    `<option value="">(Codex Default)</option>`,
+    modelOption("", "(Codex Default)", state.formModel === ""),
     ...models.map((m) => {
-      const val = m.model || m.id;
-      const sel = state.formModel === val || state.formModel === m.id ? "selected" : "";
-      return `<option value="${esc(val)}" ${sel}>${esc(m.displayName || val)}${m.isDefault ? " ★" : ""}</option>`;
+      const value = m.model || m.id;
+      const detail = [value, m.description].filter(Boolean).join(" · ");
+      return modelOption(value, m.displayName || value, m === selectedModel, detail, m.isDefault);
     }),
-    `<option value="__custom__" ${state.formModel === "__custom__" ? "selected" : ""}>Custom...</option>`,
+    modelOption("__custom__", "Custom...", state.formModel === "__custom__"),
   ].join("");
-
-  const effortOptions = [
-    `<option value="">(Model Default)</option>`,
-    ...efforts.map((ef) => {
-      const sel = state.formEffort === ef ? "selected" : "";
-      return `<option value="${esc(ef)}" ${sel}>${esc(ef)}</option>`;
-    }),
-  ].join("");
+  const effortOptions = ["", ...settingsEfforts(state.formModel)].map((effort) =>
+    `<button type="button" class="btn sm choice-pill" data-effort-option="${esc(effort)}"
+      aria-pressed="${state.formEffort === effort}">${esc(effort || "(Model Default)")}</button>`
+  ).join("");
 
   return `
     <div class="grid">
@@ -1106,8 +1114,14 @@ function renderSettingsTab() {
         <div class="card-title">${esc(t("settingsTitle"))}</div>
         <div class="form-grid">
           <div class="field">
-            <label for="model-select">${esc(t("modelLabel"))}</label>
-            <select id="model-select" class="select">${modelOptions}</select>
+            <label id="model-label" for="model-select-trigger">${esc(t("modelLabel"))}</label>
+            <div class="custom-select" id="model-select">
+              <button type="button" class="input select-trigger" id="model-select-trigger"
+                aria-expanded="false" aria-controls="model-select-menu" aria-labelledby="model-label model-select-value">
+                <span id="model-select-value">${esc(modelLabel)}</span><span class="select-arrow" aria-hidden="true"></span>
+              </button>
+              <div class="select-menu" id="model-select-menu" role="group" aria-labelledby="model-label" hidden>${modelOptions}</div>
+            </div>
             ${
               state.formModel === "__custom__"
                 ? `<input id="custom-model-input" class="input" type="text" placeholder="${esc(t("customModel"))}" value="${esc(state.formCustomModel)}" />`
@@ -1115,8 +1129,8 @@ function renderSettingsTab() {
             }
           </div>
           <div class="field">
-            <label for="effort-select">${esc(t("effortLabel"))}</label>
-            <select id="effort-select" class="select">${effortOptions}</select>
+            <span class="field-label" id="effort-label">${esc(t("effortLabel"))}</span>
+            <div class="effort-pills" role="group" aria-labelledby="effort-label">${effortOptions}</div>
           </div>
         </div>
         <div class="card-actions" style="margin-top:4px">
@@ -1308,6 +1322,14 @@ function bindApprovalEvents(root) {
     });
   });
 
+  root.querySelectorAll("[data-answer-option]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const input = btn.closest(".field").querySelector("input");
+      input.value = btn.dataset.answerOption;
+      input.focus();
+    });
+  });
+
   root.querySelectorAll("[data-answer-form]").forEach((form) => {
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -1389,20 +1411,63 @@ function bindEvents(root) {
 
   bindApprovalEvents(root);
 
-  root.querySelector("#model-select")?.addEventListener("change", (e) => {
-    state.settingsDirty = true;
-    state.formModel = e.target.value;
-    render();
+  bindSettingsEvents(root);
+}
+
+function setModelMenuOpen(component, open) {
+  component.querySelector(".select-menu").hidden = !open;
+  component.querySelector(".select-trigger").setAttribute("aria-expanded", String(open));
+}
+
+function bindModelMenuDismissal() {
+  document.addEventListener("click", (event) => {
+    const component = document.getElementById("model-select");
+    if (component && !component.contains(event.target)) setModelMenuOpen(component, false);
   });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const component = document.getElementById("model-select");
+    if (!component || component.querySelector(".select-menu").hidden) return;
+    setModelMenuOpen(component, false);
+    component.querySelector(".select-trigger").focus();
+    event.preventDefault();
+  });
+}
+
+function bindSettingsEvents(root) {
+  const component = root.querySelector("#model-select");
+  if (component) {
+    const menu = component.querySelector(".select-menu");
+    component.querySelector(".select-trigger").addEventListener("click", () => {
+      setModelMenuOpen(component, menu.hidden);
+    });
+    component.querySelectorAll("[data-model-option]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.formModel = btn.dataset.modelOption;
+        if (state.formEffort && !settingsEfforts(state.formModel).includes(state.formEffort)) {
+          state.formEffort = "";
+        }
+        state.settingsDirty = true;
+        setModelMenuOpen(component, false);
+        render();
+        const focusTarget = state.formModel === "__custom__" ? "#custom-model-input" : "#model-select-trigger";
+        root.querySelector(focusTarget)?.focus();
+      });
+    });
+  }
 
   root.querySelector("#custom-model-input")?.addEventListener("input", (e) => {
     state.settingsDirty = true;
     state.formCustomModel = e.target.value;
   });
 
-  root.querySelector("#effort-select")?.addEventListener("change", (e) => {
-    state.settingsDirty = true;
-    state.formEffort = e.target.value;
+  const effortButtons = root.querySelectorAll("[data-effort-option]");
+  effortButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.settingsDirty = true;
+      state.formEffort = btn.dataset.effortOption;
+      effortButtons.forEach((option) => option.setAttribute("aria-pressed", String(option === btn)));
+    });
   });
 
   root.querySelector("#save-settings-btn")?.addEventListener("click", () => saveSettings());
@@ -1435,6 +1500,7 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function boot() {
+  bindModelMenuDismissal();
   render();
   try {
     await app.connect();
