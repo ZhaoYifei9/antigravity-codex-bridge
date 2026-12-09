@@ -295,14 +295,49 @@ export class MockCodexAppServer {
       case "thread/turns/list": {
         const t = this.threads.get(params.threadId);
         if (!t) return fail(-32004, "Thread not found");
-        return reply({ data: t.turns, nextCursor: null });
+        const desc = params.sortDirection !== "asc";
+        const ordered = desc ? [...t.turns].reverse() : [...t.turns];
+        const offset = params.cursor ? Number(params.cursor) : 0;
+        const limit = params.limit ? Math.max(1, Number(params.limit)) : ordered.length;
+        const slice = ordered.slice(offset, offset + limit);
+        const nextOffset = offset + slice.length;
+        const nextCursor = nextOffset < ordered.length ? String(nextOffset) : null;
+        const view = params.itemsView || "summary";
+        const data = slice.map((turn) => {
+          const allItems = Array.isArray(turn.items) ? turn.items : [];
+          let items = allItems;
+          if (view === "summary") {
+            const userMsgs = allItems.filter((it) => it?.type === "userMessage");
+            const finalAns =
+              allItems.findLast((it) => it?.type === "agentMessage" && it.phase === "final_answer") ??
+              allItems.findLast((it) => it?.type === "agentMessage" && !it.phase);
+            items = [...userMsgs, ...(finalAns ? [finalAns] : [])];
+          }
+          return { ...turn, itemsView: view, items };
+        });
+        return reply({ data, nextCursor, backwardsCursor: null });
       }
 
       case "thread/items/list": {
         const t = this.threads.get(params.threadId);
         if (!t) return fail(-32004, "Thread not found");
-        const items = t.turns.flatMap((turn) => turn.items || []);
-        return reply({ data: items, nextCursor: null });
+        const targetTurns = params.turnId
+          ? t.turns.filter((turn) => turn.id === params.turnId)
+          : t.turns;
+        const entries = targetTurns.flatMap((turn) =>
+          (turn.items || []).map((item) => ({
+            turnId: turn.id,
+            item,
+            startedAtMs: item.startedAtMs ?? null,
+            completedAtMs: item.completedAtMs ?? null,
+          }))
+        );
+        const offset = params.cursor ? Number(params.cursor) : 0;
+        const limit = params.limit ? Math.max(1, Number(params.limit)) : entries.length;
+        const slice = entries.slice(offset, offset + limit);
+        const nextOffset = offset + slice.length;
+        const nextCursor = nextOffset < entries.length ? String(nextOffset) : null;
+        return reply({ data: slice, nextCursor, backwardsCursor: null });
       }
 
       case "thread/fork": {

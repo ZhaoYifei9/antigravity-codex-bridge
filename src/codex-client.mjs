@@ -278,6 +278,7 @@ export class CodexAppServerClient extends EventEmitter {
       : (process.env.CODEX_BRIDGE_DATA_DIR || null);
     this._telemetryDirReady = false;
     this.connectionEpoch = 0;
+    this._consecutiveTimeouts = 0;
     this.approvalIdEpochs = new Map(); // remember reused IDs so stale unversioned replies cannot apply
     this.nextId = 1;
     this.pendingRpc = new Map(); // id -> { resolve, reject, timer }
@@ -494,6 +495,7 @@ export class CodexAppServerClient extends EventEmitter {
 
   _invalidateConnection() {
     this.connectionEpoch++;
+    this._consecutiveTimeouts = 0;
     this.initialized = false;
     this.pendingApprovals.clear();
     for (const p of this.pendingRpc.values()) {
@@ -577,7 +579,18 @@ export class CodexAppServerClient extends EventEmitter {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(id);
-        reject(new Error(`Codex RPC '${method}' timed out after ${timeoutMs}ms`));
+        this._consecutiveTimeouts += 1;
+        const err = Object.assign(
+          new Error(`Codex RPC '${method}' timed out after ${timeoutMs}ms`),
+          { code: "CODEX_RPC_TIMEOUT" }
+        );
+        if (method === "initialize" || this._consecutiveTimeouts >= 2) {
+          process.stderr.write(
+            `[codex-bridge] resetting transport after ${this._consecutiveTimeouts} consecutive RPC timeout(s) (${method})\n`
+          );
+          this._resetTransport();
+        }
+        reject(err);
       }, timeoutMs);
 
       this.pendingRpc.set(id, { resolve, reject, timer });
@@ -644,6 +657,7 @@ export class CodexAppServerClient extends EventEmitter {
     } catch {
       return;
     }
+    this._consecutiveTimeouts = 0;
 
     // 1. Response to client RPC
     if (msg.id !== undefined && !msg.method) {

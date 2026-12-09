@@ -1208,3 +1208,192 @@ it("silently refreshes cached UI on entry, focus and visibility without resettin
   await events.get("focus")();
   assert.equal(input.value, "", "an ID reused in a new epoch does not inherit a draft");
 });
+
+it("uses fast paginated summary turns and lazy readTurnItems for UI reader without duplicating JSON text", async () => {
+  const calls = [];
+  const fullTurns = Array.from({ length: 18 }, (_, i) => ({
+    id: `turn_${i + 1}`,
+    status: "completed",
+    startedAt: 1000 + i * 10,
+    completedAt: 1005 + i * 10,
+    durationMs: 5000,
+    items: [
+      { type: "userMessage", id: `u_${i + 1}`, content: [{ type: "text", text: `Prompt ${i + 1}` }] },
+      { type: "commandExecution", id: `c_${i + 1}`, command: "npm test", status: "completed", exitCode: 0, aggregatedOutput: "z".repeat(2000) },
+      { type: "agentMessage", id: `a_${i + 1}`, phase: "final_answer", text: `Answer ${i + 1}` },
+    ],
+  }));
+  const client = {
+    request: async (method, params) => {
+      calls.push([method, params]);
+      if (method === "thread/read") {
+        assert.equal(params.includeTurns, false, "UI read must not call thread/read(includeTurns: true)");
+        return { thread: { id: "big_thr", name: "Big Thread", cwd: "/tmp/big" } };
+      }
+      if (method === "thread/turns/list") {
+        assert.equal(params.itemsView, "summary");
+        const desc = [...fullTurns].reverse();
+        const offset = params.cursor ? Number(params.cursor) : 0;
+        const limit = params.limit ?? 15;
+        const page = desc.slice(offset, offset + limit).map((turn) => ({
+          ...turn,
+          itemsView: "summary",
+          items: [turn.items[0], turn.items[2]],
+        }));
+        const nextOffset = offset + page.length;
+        return { data: page, nextCursor: nextOffset < desc.length ? String(nextOffset) : null };
+      }
+      if (method === "thread/items/list") {
+        const turn = fullTurns.find((t) => t.id === params.turnId);
+        return {
+          data: (turn?.items || []).map((item) => ({
+            turnId: turn.id,
+            item,
+            startedAtMs: 1000,
+            completedAtMs: 1200,
+          })),
+          nextCursor: null,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    },
+  };
+
+  const page1 = await executeTool(client, "codex_ui_thread_action", { action: "read", threadId: "big_thr" });
+  assert.equal(page1.text, "ok", "app-only response must not duplicate multi-MB JSON into text");
+  assert.equal(page1.data.paginated, true);
+  assert.equal(page1.data.turns.length, 15);
+  assert.equal(page1.data.turns[0].id, "turn_4", "turns are reversed to chronological order");
+  assert.equal(page1.data.turns.at(-1).id, "turn_18");
+  assert.equal(page1.data.turns[0].itemsView, "summary");
+  assert.equal(page1.data.turnsNextCursor, "15");
+  assert.equal(page1.data.stats.hasMoreTurns, true);
+  assert.equal(page1.data.stats.toolCallCount, undefined, "summary page omits misleading 0 tool count");
+
+  const page2 = await executeTool(client, "codex_ui_thread_action", {
+    action: "read",
+    threadId: "big_thr",
+    cursor: page1.data.turnsNextCursor,
+  });
+  assert.equal(page2.data.turns.length, 3);
+  assert.deepEqual(page2.data.turns.map((t) => t.id), ["turn_1", "turn_2", "turn_3"]);
+  assert.equal(page2.data.turnsNextCursor, null);
+
+  const hydrated = await executeTool(client, "codex_ui_thread_action", {
+    action: "readTurnItems",
+    threadId: "big_thr",
+    turnId: "turn_18",
+  });
+  assert.equal(hydrated.text, "ok");
+  assert.equal(hydrated.data.items.length, 3);
+  const cmd = hydrated.data.items.find((it) => it.type === "commandExecution");
+  assert.equal(cmd.outputPreview.length, 800, "UI item outputPreview is capped at 800 chars");
+  assert.equal(cmd.startedAtMs, 1000);
+  assert.equal(cmd.completedAtMs, 1200);
+});
+
+it("resets a wedged Codex transport after two consecutive RPC timeouts", async () => {
+  let closed = 0;
+  const c = new CodexAppServerClient({ mode: "daemon", requestTimeoutMs: 25 });
+  c.transport = {
+    connected: true,
+    send() {},
+    close() {
+      this.connected = false;
+      closed += 1;
+    },
+  };
+  c.initialized = true;
+
+  await assert.rejects(() => c._rawRequest("thread/list", {}), /timed out after 25ms/);
+  assert.equal(closed, 0, "single timeout keeps transport open");
+  assert.equal(c.initialized, true);
+
+  await assert.rejects(() => c._rawRequest("thread/list", {}), /timed out after 25ms/);
+  assert.equal(closed, 1, "second consecutive timeout recycles wedged transport");
+  assert.equal(c.transport, null);
+  assert.equal(c.initialized, false);
+  assert.equal(c._consecutiveTimeouts, 0);
+});
+
+it("renders lazy turn execution blocks and Load Earlier Turns pagination in the reader UI", async () => {
+  const toolCalls = [];
+  const ui = vm.runInNewContext(loadUiSource() + `
+    renderReaderRegion = () => {};
+    state.data = { threads: [{ id: "thr_big", name: "Big", cwd: "/tmp/big" }] };
+    state.inspectedThreadId = "thr_big";
+    state.inspectedDetail = {
+      thread: { id: "thr_big", name: "Big", cwd: "/tmp/big" },
+      turnsNextCursor: "15",
+      stats: { turnCount: 2, hasMoreTurns: true },
+      turns: [
+        {
+          id: "t2", status: "completed", durationMs: 28000, itemsView: "summary",
+          items: [
+            { type: "userMessage", text: "Question 2" },
+            { type: "agentMessage", phase: "final_answer", text: "Answer 2" },
+          ],
+        },
+      ],
+    };
+    ({ state, renderReader, loadEarlierTurns, hydrateTurnItems });
+  `, {
+    navigator: { language: "zh-CN" },
+    renderMarkdown,
+    document: { getElementById: () => null },
+    App: class {
+      async callServerTool({ name, arguments: args }) {
+        toolCalls.push([name, args]);
+        if (args.action === "read" && args.cursor === "15") {
+          return {
+            structuredContent: {
+              turnsNextCursor: null,
+              turns: [{
+                id: "t1", status: "completed", durationMs: 4000, itemsView: "summary",
+                items: [
+                  { type: "userMessage", text: "Question 1" },
+                  { type: "agentMessage", phase: "final_answer", text: "Answer 1" },
+                ],
+              }],
+            },
+          };
+        }
+        if (args.action === "readTurnItems" && args.turnId === "t2") {
+          return {
+            structuredContent: {
+              threadId: "thr_big",
+              turnId: "t2",
+              items: [
+                { type: "userMessage", text: "Question 2" },
+                { type: "commandExecution", id: "c1", command: "npm test", status: "completed", exitCode: 0, outputLines: 5, actionKind: "command" },
+                { type: "agentMessage", phase: "final_answer", text: "Answer 2" },
+              ],
+              nextCursor: null,
+            },
+          };
+        }
+        throw new Error(`Unexpected call: ${name} ${JSON.stringify(args)}`);
+      }
+    },
+  });
+
+  const initialHtml = ui.renderReader();
+  assert.match(initialHtml, /id="load-earlier-turns"[^>]*>加载更早的对话/);
+  assert.match(initialHtml, /2\+ 次提问/);
+  assert.match(initialHtml, /data-lazy-turn="t2"/);
+  assert.match(initialHtml, /点击展开执行步骤/);
+
+  await ui.hydrateTurnItems("thr_big", "t2");
+  const hydratedHtml = ui.renderReader();
+  assert.doesNotMatch(hydratedHtml, /data-lazy-turn="t2"/);
+  assert.match(hydratedHtml, /执行过程 · 1 步 · 1 个命令 · ⏱ 28s/);
+  assert.match(hydratedHtml, /npm test/);
+
+  await ui.loadEarlierTurns();
+  assert.deepEqual(Array.from(ui.state.inspectedDetail.turns, (t) => t.id), ["t1", "t2"]);
+  assert.equal(ui.state.inspectedDetail.turnsNextCursor, null);
+  const afterEarlierHtml = ui.renderReader();
+  assert.doesNotMatch(afterEarlierHtml, /id="load-earlier-turns"/);
+  assert.match(afterEarlierHtml, /Question 1[\s\S]*Question 2/);
+  assert.equal(toolCalls.length, 2);
+});

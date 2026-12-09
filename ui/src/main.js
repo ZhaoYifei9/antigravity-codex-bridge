@@ -23,7 +23,13 @@ const I18N = {
     stepCount: "{n} step(s)",
     commandCount: "{n} command(s)",
     questionCount: "{n} turn(s)",
+    moreTurnsLoaded: "{n}+ turn(s)",
     toolCount: "{n} tool call(s)",
+    loadEarlierTurns: "Load earlier turns",
+    loadExecution: "Click to load steps",
+    loadingExecution: "Loading steps...",
+    noExecutionSteps: "No intermediate tool steps",
+    loadMoreSteps: "Load more steps",
     lineCount: "{n} lines",
     stepReasoning: "Reasoning",
     stepCommentary: "Update",
@@ -101,7 +107,13 @@ const I18N = {
     stepCount: "{n} 步",
     commandCount: "{n} 个命令",
     questionCount: "{n} 次提问",
+    moreTurnsLoaded: "{n}+ 次提问",
     toolCount: "{n} 次工具调用",
+    loadEarlierTurns: "加载更早的对话",
+    loadExecution: "点击展开执行步骤",
+    loadingExecution: "加载执行步骤...",
+    noExecutionSteps: "无中间执行步骤",
+    loadMoreSteps: "加载更多步骤",
     lineCount: "{n} 行",
     stepReasoning: "推理",
     stepCommentary: "进度",
@@ -184,6 +196,8 @@ const state = {
   selectedArchived: null,
   readerRequest: 0,
   readerFolds: new Map(),
+  hydratedTurns: new Map(),
+  loadingEarlierTurns: false,
   formModel: "",
   formCustomModel: "",
   formEffort: "",
@@ -497,6 +511,11 @@ async function inspectThread(threadId, { refresh = false, silent = false } = {})
     state.selectedThread = state.data?.threads?.find((thread) => thread.id === threadId);
     state.selectedArchived = state.selectedThread?.archived ?? state.archived;
     state.readerFolds.clear();
+    state.hydratedTurns.clear();
+    state.loadingEarlierTurns = false;
+  } else if (refresh && !silent) {
+    state.hydratedTurns.clear();
+    state.loadingEarlierTurns = false;
   }
   state.inspectedThreadId = threadId;
   const previous = changed ? {} : state.inspectedDetail;
@@ -515,12 +534,137 @@ async function inspectThread(threadId, { refresh = false, silent = false } = {})
   try {
     const detail = await callAppTool("codex_ui_thread_action", { action: "read", threadId });
     if (request !== state.readerRequest) return;
-    state.inspectedDetail = detail;
+    if (silent && previous?.turns?.length && detail?.turns?.length) {
+      const latestIds = new Set(detail.turns.map((turn) => turn.id));
+      const olderKept = previous.turns.filter((turn) => !latestIds.has(turn.id));
+      const mergedTurns = [...olderKept, ...detail.turns];
+      const turnsNextCursor = olderKept.length > 0
+        ? (previous.turnsNextCursor ?? null)
+        : (detail.turnsNextCursor ?? null);
+      state.inspectedDetail = {
+        ...detail,
+        turns: mergedTurns,
+        totalTurns: mergedTurns.length,
+        turnsNextCursor,
+        stats: {
+          ...(detail.stats || {}),
+          turnCount: mergedTurns.length,
+          hasMoreTurns: Boolean(turnsNextCursor),
+          firstStartedAt: mergedTurns.find((turn) => turn.startedAt != null)?.startedAt ?? detail.stats?.firstStartedAt ?? null,
+          lastCompletedAt: [...mergedTurns].reverse().find((turn) => turn.completedAt != null)?.completedAt ?? detail.stats?.lastCompletedAt ?? null,
+        },
+      };
+    } else {
+      state.inspectedDetail = detail;
+    }
   } catch (err) {
     if (request !== state.readerRequest || silent) return;
     state.inspectedDetail = { ...previous, loading: false, error: err.message };
   }
   renderReaderRegion({ stickToBottom: silent });
+  const turns = state.inspectedDetail?.turns || [];
+  const lastTurn = turns[turns.length - 1];
+  if (lastTurn?.id && ["inProgress", "running", "active"].includes(lastTurn.status) &&
+      (lastTurn.itemsView === "summary" || state.hydratedTurns.has(lastTurn.id))) {
+    hydrateTurnItems(threadId, lastTurn.id, { force: silent });
+  }
+}
+
+async function loadEarlierTurns() {
+  const threadId = state.inspectedThreadId;
+  const detail = state.inspectedDetail;
+  if (!threadId || !detail?.turnsNextCursor || state.loadingEarlierTurns) return;
+  const scrollBefore = document.getElementById("reader-scroll");
+  const prevHeight = scrollBefore?.scrollHeight ?? 0;
+  const prevTop = scrollBefore?.scrollTop ?? 0;
+  state.loadingEarlierTurns = true;
+  renderReaderRegion();
+  try {
+    const older = await callAppTool("codex_ui_thread_action", {
+      action: "read",
+      threadId,
+      cursor: detail.turnsNextCursor,
+    });
+    if (state.inspectedThreadId !== threadId) return;
+    const existing = state.inspectedDetail?.turns || [];
+    const seen = new Set(existing.map((turn) => turn.id));
+    const prepended = (older?.turns || []).filter((turn) => !seen.has(turn.id));
+    const mergedTurns = [...prepended, ...existing];
+    const nextCursor = older?.turnsNextCursor ?? null;
+    state.inspectedDetail = {
+      ...state.inspectedDetail,
+      turns: mergedTurns,
+      totalTurns: mergedTurns.length,
+      turnsNextCursor: nextCursor,
+      stats: {
+        ...(state.inspectedDetail?.stats || {}),
+        turnCount: mergedTurns.length,
+        hasMoreTurns: Boolean(nextCursor),
+        firstStartedAt: mergedTurns.find((turn) => turn.startedAt != null)?.startedAt ?? state.inspectedDetail?.stats?.firstStartedAt ?? null,
+      },
+    };
+  } catch (err) {
+    if (state.inspectedThreadId === threadId) setToast(err.message, "error");
+  } finally {
+    state.loadingEarlierTurns = false;
+    if (state.inspectedThreadId === threadId) {
+      renderReaderRegion();
+      const scrollAfter = document.getElementById("reader-scroll");
+      if (scrollAfter && prevHeight > 0) {
+        scrollAfter.scrollTop = prevTop + Math.max(0, scrollAfter.scrollHeight - prevHeight);
+      }
+    }
+  }
+}
+
+async function hydrateTurnItems(threadId, turnId, { appendCursor = null, force = false } = {}) {
+  if (!threadId || !turnId || state.inspectedThreadId !== threadId) return;
+  const existing = state.hydratedTurns.get(turnId);
+  if (appendCursor) {
+    if (existing?.loadingMore) return;
+  } else if (existing?.loading || (existing?.loaded && !force)) {
+    return;
+  }
+  state.hydratedTurns.set(turnId, {
+    items: existing?.items || [],
+    nextCursor: existing?.nextCursor ?? null,
+    loaded: Boolean(existing?.loaded),
+    loading: !appendCursor && !existing?.loaded,
+    loadingMore: Boolean(appendCursor),
+    error: null,
+  });
+  if (!force) renderReaderRegion();
+  try {
+    const args = { action: "readTurnItems", threadId, turnId };
+    if (appendCursor) args.cursor = appendCursor;
+    const res = await callAppTool("codex_ui_thread_action", args);
+    if (state.inspectedThreadId !== threadId) return;
+    const fetched = Array.isArray(res?.items) ? res.items : [];
+    let items = fetched;
+    if (appendCursor && existing?.items?.length) {
+      const seen = new Set(existing.items.map((it) => it.id).filter(Boolean));
+      items = [...existing.items, ...fetched.filter((it) => !it.id || !seen.has(it.id))];
+    }
+    state.hydratedTurns.set(turnId, {
+      items,
+      nextCursor: res?.nextCursor ?? null,
+      loaded: true,
+      loading: false,
+      loadingMore: false,
+      error: null,
+    });
+  } catch (err) {
+    if (state.inspectedThreadId !== threadId) return;
+    state.hydratedTurns.set(turnId, {
+      items: existing?.items || [],
+      nextCursor: existing?.nextCursor ?? null,
+      loaded: Boolean(existing?.loaded),
+      loading: false,
+      loadingMore: false,
+      error: err.message,
+    });
+  }
+  renderReaderRegion({ stickToBottom: force });
 }
 
 function closeReader() {
@@ -531,6 +675,8 @@ function closeReader() {
   state.selectedThread = null;
   state.selectedArchived = null;
   state.readerFolds.clear();
+  state.hydratedTurns.clear();
+  state.loadingEarlierTurns = false;
   renderReaderRegion();
   let focus = document.getElementById("search-input");
   document.querySelectorAll("[data-inspect]").forEach((row) => {
@@ -781,7 +927,8 @@ function renderExecutionStep(item, key) {
 }
 
 function renderReaderTurn(turn, index, isLast) {
-  const items = turn.items || [];
+  const hydrated = turn.id ? state.hydratedTurns.get(turn.id) : null;
+  const items = hydrated?.loaded && hydrated.items.length ? hydrated.items : (turn.items || []);
   const turnKey = String(turn.id ?? index);
   const prompts = items.filter((item) => item.type === "userMessage").map((item, i) => {
     const text = item.text || "";
@@ -799,13 +946,40 @@ function renderReaderTurn(turn, index, isLast) {
   const running = ["inProgress", "running", "active"].includes(turn.status);
   const duration = readerDuration(turn.durationMs ??
     (turn.startedAt != null && turn.completedAt != null ? readerTimeMs(turn.completedAt) - readerTimeMs(turn.startedAt) : null));
-  const summary = [t("execution"), t("stepCount").replace("{n}", steps.length),
-    t("commandCount").replace("{n}", steps.filter((item) => item.type === "commandExecution").length),
-    duration && `⏱ ${duration}`].filter(Boolean).join(" · ");
-  const process = steps.length ? `<details class="execution" data-reader-fold="${esc(turnKey)}:execution"${isLast || running ? " open" : ""}>
-    <summary>${esc(summary)}</summary>
-    <div class="execution-steps">${steps.map((item, i) => renderExecutionStep(item, `${turnKey}:step:${item.id ?? i}`)).join("")}</div>
-  </details>` : "";
+  const isLazySummary = turn.itemsView === "summary" && !hydrated?.loaded;
+  let process = "";
+  if (isLazySummary && turn.id) {
+    const lazySummary = [
+      t("execution"),
+      duration && `⏱ ${duration}`,
+      hydrated?.loading ? t("loadingExecution") : t("loadExecution"),
+    ].filter(Boolean).join(" · ");
+    const lazyOpen = running || hydrated?.loading || hydrated?.error ? " open" : "";
+    const lazyBody = hydrated?.error
+      ? `<div class="reader-note">${esc(hydrated.error)}</div>`
+      : `<div class="reader-note">${esc(t("loadingExecution"))}</div>`;
+    process = `<details class="execution execution-lazy" data-lazy-turn="${esc(turn.id)}" data-reader-fold="${esc(turnKey)}:execution"${lazyOpen}>
+      <summary>${esc(lazySummary)}</summary>
+      <div class="execution-steps">${lazyBody}</div>
+    </details>`;
+  } else if (steps.length) {
+    const summary = [t("execution"), t("stepCount").replace("{n}", steps.length),
+      t("commandCount").replace("{n}", steps.filter((item) => item.type === "commandExecution").length),
+      duration && `⏱ ${duration}`].filter(Boolean).join(" · ");
+    const moreStepsBtn = hydrated?.nextCursor
+      ? `<div class="load-more-wrap"><button class="btn sm" data-more-steps-turn="${esc(turn.id)}" ${hydrated.loadingMore ? "disabled" : ""}>${esc(hydrated.loadingMore ? t("loadingMore") : t("loadMoreSteps"))}</button></div>`
+      : "";
+    process = `<details class="execution" data-reader-fold="${esc(turnKey)}:execution"${isLast || running || hydrated?.loaded ? " open" : ""}>
+      <summary>${esc(summary)}</summary>
+      <div class="execution-steps">${steps.map((item, i) => renderExecutionStep(item, `${turnKey}:step:${item.id ?? i}`)).join("")}${moreStepsBtn}</div>
+    </details>`;
+  } else if (hydrated?.loaded) {
+    const emptySummary = [t("execution"), duration && `⏱ ${duration}`].filter(Boolean).join(" · ");
+    process = `<details class="execution" data-reader-fold="${esc(turnKey)}:execution" open>
+      <summary>${esc(emptySummary)}</summary>
+      <div class="execution-steps"><div class="reader-note">${esc(t("noExecutionSteps"))}</div></div>
+    </details>`;
+  }
   const error = turn.error ? `<div class="reader-note">${esc(turn.error.message ?? turn.error)}</div>` : "";
   return `<article class="reader-turn">
     ${prompts}
@@ -838,9 +1012,15 @@ function renderReader() {
   const endLabel = readerDate(end, new Date(readerTimeMs(start)).toDateString() !== new Date(readerTimeMs(end)).toDateString());
   const duration = startLabel && endLabel ? readerDuration(readerTimeMs(end) - readerTimeMs(start)) : "";
   const dates = startLabel && endLabel ? `${startLabel} → ${endLabel}${duration ? ` (${duration})` : ""}` : startLabel || endLabel;
-  const meta = [dates, stats.turnCount != null && t("questionCount").replace("{n}", stats.turnCount),
+  const turnCountLabel = stats.turnCount != null
+    ? t(stats.hasMoreTurns ? "moreTurnsLoaded" : "questionCount").replace("{n}", stats.turnCount)
+    : null;
+  const meta = [dates, turnCountLabel,
     stats.toolCallCount != null && t("toolCount").replace("{n}", stats.toolCallCount), model].filter(Boolean);
   const turns = detail.turns || [];
+  const earlierBtn = detail.turnsNextCursor
+    ? `<div class="reader-earlier-wrap"><button class="btn sm" id="load-earlier-turns" ${state.loadingEarlierTurns || detail.loading ? "disabled" : ""}>${esc(state.loadingEarlierTurns ? t("loadingMore") : t("loadEarlierTurns"))}</button></div>`
+    : "";
   return `<div class="reader-scroll" id="reader-scroll" tabindex="0" aria-label="${t("readerLabel")}">
     <header class="reader-header">
       <button class="btn sm reader-back" id="reader-back">← ${t("backToList")}</button>
@@ -858,6 +1038,7 @@ function renderReader() {
     <div class="reader-content">
       ${detail.loading ? `<div class="reader-note" role="status">${t("loadingMore")}</div>` : ""}
       ${detail.error ? `<div class="toast error" role="alert">${esc(detail.error)}</div>` : ""}
+      ${earlierBtn}
       ${turns.length ? turns.map((turn, i) => renderReaderTurn(turn, i, i === turns.length - 1)).join("")
         : !detail.loading && !detail.error ? `<div class="reader-note">${t("noTurns")}</div>` : ""}
     </div>
@@ -1300,6 +1481,7 @@ function bindReaderEvents(container) {
     });
   });
   container.querySelector("#reader-back")?.addEventListener("click", closeReader);
+  container.querySelector("#load-earlier-turns")?.addEventListener("click", () => loadEarlierTurns());
   container.querySelector("#reader-latest")?.addEventListener("click", () => {
     const scroll = container.querySelector("#reader-scroll");
     scroll?.scrollTo({
@@ -1310,7 +1492,26 @@ function bindReaderEvents(container) {
   container.querySelectorAll("[data-reader-fold]").forEach((el) => {
     const key = el.dataset.readerFold;
     if (state.readerFolds.has(key)) el.open = state.readerFolds.get(key);
-    el.querySelector("summary")?.addEventListener("click", () => state.readerFolds.set(key, !el.open));
+    el.querySelector("summary")?.addEventListener("click", () => {
+      const nextOpen = !el.open;
+      state.readerFolds.set(key, nextOpen);
+      if (nextOpen && el.dataset.lazyTurn) {
+        hydrateTurnItems(state.inspectedThreadId, el.dataset.lazyTurn);
+      }
+    });
+    if (el.dataset.lazyTurn) {
+      el.addEventListener("toggle", () => {
+        state.readerFolds.set(key, Boolean(el.open));
+        if (el.open) hydrateTurnItems(state.inspectedThreadId, el.dataset.lazyTurn);
+      });
+    }
+  });
+  container.querySelectorAll("[data-more-steps-turn]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const turnId = btn.dataset.moreStepsTurn;
+      const cursor = state.hydratedTurns.get(turnId)?.nextCursor;
+      if (cursor) hydrateTurnItems(state.inspectedThreadId, turnId, { appendCursor: cursor });
+    });
   });
 }
 

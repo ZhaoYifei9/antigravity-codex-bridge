@@ -787,6 +787,7 @@ html, body {
 .reader-meta, .message-meta, .step-meta { color: var(--fg-2); font-size: 11px; font-variant-numeric: tabular-nums; }
 .reader-back { display: none; }
 .reader-content { width: min(100%, 860px); margin: 0 auto; padding: 20px clamp(13px, 2.5vw, 32px) 70px; }
+.reader-earlier-wrap { display: flex; justify-content: center; margin-bottom: 18px; }
 .reader-note { color: var(--fg-2); padding-block: 10px; }
 .reader-turn + .reader-turn { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--border); }
 .reader-prompt { width: fit-content; max-width: 88%; margin: 0 0 15px auto; }

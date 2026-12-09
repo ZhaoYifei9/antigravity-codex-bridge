@@ -502,7 +502,7 @@ export const TOOLS = [
   },
   {
     name: "codex_ui_thread_action",
-    description: "App-only: perform thread actions (read, interrupt, archive, unarchive, compact, fork, rename, openDesktop).",
+    description: "App-only: perform thread actions (read, readTurnItems, interrupt, archive, unarchive, compact, fork, rename, openDesktop).",
     _meta: APP_ONLY_META,
     inputSchema: {
       type: "object",
@@ -510,9 +510,12 @@ export const TOOLS = [
       properties: {
         action: {
           type: "string",
-          enum: ["read", "interrupt", "archive", "unarchive", "compact", "fork", "rename", "openDesktop"],
+          enum: ["read", "readTurnItems", "interrupt", "archive", "unarchive", "compact", "fork", "rename", "openDesktop"],
         },
         threadId: { type: "string" },
+        turnId: { type: "string" },
+        cursor: { type: "string" },
+        limit: { type: "number" },
         name: { type: "string" },
       },
     },
@@ -849,6 +852,29 @@ async function runTurnAndOptionallyWait(client, threadId, params, { wait, timeou
   return snap;
 }
 
+function summarizeUiItem(item) {
+  const s = summarizeItem(item);
+  if (s && typeof s.outputPreview === "string" && s.outputPreview.length > 800) {
+    return { ...s, outputPreview: s.outputPreview.slice(-800) };
+  }
+  return s;
+}
+
+function summarizeTurnForUi(turn, fallbackView = "full") {
+  return {
+    id: turn.id,
+    status: turn.status,
+    error: turn.error || null,
+    startedAt: turn.startedAt ?? null,
+    completedAt: turn.completedAt ?? null,
+    durationMs: turn.durationMs ?? null,
+    itemsView: turn.itemsView || fallbackView,
+    items: Array.isArray(turn.items)
+      ? turn.items.map(summarizeUiItem).filter(Boolean)
+      : [],
+  };
+}
+
 /**
  * Execute an MCP tool call. Returns `{ data, structuredContent? }`.
  */
@@ -881,7 +907,7 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         allProviders: args.allProviders !== false,
         includeSubagents: Boolean(args.includeSubagents),
       });
-      return { data, structuredContent: data };
+      return { text: "ok", data, structuredContent: data };
     }
 
     case "codex_ui_update_config": {
@@ -918,7 +944,8 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         reloadUserConfig: true,
       });
       const overview = await buildUiOverview(client, { limit: 25 });
-      return { data: { writeRes, overview }, structuredContent: { writeRes, overview } };
+      const data = { writeRes, overview };
+      return { text: "ok", data, structuredContent: data };
     }
 
     case "codex_open_project": {
@@ -931,28 +958,105 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         const cwd = res?.thread?.cwd;
         if (!cwd) throw new Error(`Thread '${args.threadId}' has no project directory to open.`);
         const data = await openProject(client, cwd);
-        return { data, structuredContent: data };
+        return { text: "ok", data, structuredContent: data };
+      }
+      if (args.action === "readTurnItems") {
+        if (!args.turnId) throw new Error("turnId is required for readTurnItems.");
+        const limit = Math.min(200, Math.max(1, Number(args.limit ?? 100)));
+        const params = { threadId: args.threadId, turnId: args.turnId, limit };
+        if (args.cursor) params.cursor = args.cursor;
+        const res = await client.request("thread/items/list", params);
+        const entries = Array.isArray(res?.data) ? res.data : [];
+        const items = entries
+          .map((entry) => {
+            if (entry && typeof entry === "object" && entry.item && typeof entry.item === "object") {
+              return summarizeUiItem({
+                ...entry.item,
+                startedAtMs: entry.startedAtMs ?? entry.item.startedAtMs ?? null,
+                completedAtMs: entry.completedAtMs ?? entry.item.completedAtMs ?? null,
+              });
+            }
+            return summarizeUiItem(entry);
+          })
+          .filter(Boolean);
+        const data = {
+          threadId: args.threadId,
+          turnId: args.turnId,
+          items,
+          nextCursor: res?.nextCursor ?? null,
+        };
+        return { text: "ok", data, structuredContent: data };
       }
       if (args.action === "read") {
+        const limit = Math.min(50, Math.max(1, Number(args.limit ?? 15)));
+        const turnsParams = { threadId: args.threadId, limit, itemsView: "summary" };
+        if (args.cursor) turnsParams.cursor = args.cursor;
+
+        const [metaRes, turnsRes] = await Promise.all([
+          client.request("thread/read", { threadId: args.threadId, includeTurns: false }),
+          client.request("thread/turns/list", turnsParams).catch((err) => ({ __fallbackErr: err })),
+        ]);
+
+        if (turnsRes && !turnsRes.__fallbackErr && Array.isArray(turnsRes.data)) {
+          const ordered = [...turnsRes.data].reverse();
+          const turns = ordered.map((turn) => summarizeTurnForUi(turn, "summary"));
+          const allSummary = turns.length > 0 && turns.every((t) => t.itemsView === "summary");
+          const stats = {
+            turnCount: turns.length,
+            hasMoreTurns: Boolean(turnsRes.nextCursor),
+            firstStartedAt: turns.find((t) => t.startedAt != null)?.startedAt ?? null,
+            lastCompletedAt: [...turns].reverse().find((t) => t.completedAt != null)?.completedAt ?? null,
+          };
+          if (!allSummary) {
+            let toolCallCount = 0;
+            let commandCount = 0;
+            let fileChangeCount = 0;
+            for (const turn of turns) {
+              for (const item of turn.items) {
+                switch (item?.type) {
+                  case "commandExecution": commandCount++; toolCallCount++; break;
+                  case "fileChange": fileChangeCount++; toolCallCount++; break;
+                  case "mcpToolCall":
+                  case "dynamicToolCall":
+                  case "collabAgentToolCall":
+                  case "webSearch": toolCallCount++; break;
+                }
+              }
+            }
+            stats.toolCallCount = toolCallCount;
+            stats.commandCount = commandCount;
+            stats.fileChangeCount = fileChangeCount;
+          }
+          const data = {
+            thread: metaRes?.thread ? compactThread(metaRes.thread) : { id: args.threadId },
+            totalTurns: turns.length,
+            turns,
+            turnsNextCursor: turnsRes.nextCursor ?? null,
+            paginated: true,
+            stats,
+          };
+          return { text: "ok", data, structuredContent: data };
+        }
+
         const readRes = await executeTool(client, "codex_read_thread", {
           threadId: args.threadId,
           mode: "summary",
           lastTurns: 20,
         });
-        return { data: readRes.data, structuredContent: readRes.data };
+        return { text: "ok", data: readRes.data, structuredContent: readRes.data };
       }
       if (args.action === "interrupt") {
         const res = await executeTool(client, "codex_interrupt_turn", {
           threadId: args.threadId,
         });
-        return { data: res.data, structuredContent: res.data };
+        return { text: "ok", data: res.data, structuredContent: res.data };
       }
       const res = await executeTool(client, "codex_manage_thread", {
         action: args.action,
         threadId: args.threadId,
         name: args.name,
       });
-      return { data: res.data, structuredContent: res.data };
+      return { text: "ok", data: res.data, structuredContent: res.data };
     }
 
     case "codex_ui_respond_approval": {
@@ -964,7 +1068,7 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         answers: args.answers,
         rawResult: args.rawResult,
       });
-      return { data: res.data, structuredContent: res.data };
+      return { text: "ok", data: res.data, structuredContent: res.data };
     }
 
     case "codex_status": {
