@@ -187,9 +187,15 @@ const state = {
   formModel: "",
   formCustomModel: "",
   formEffort: "",
+  settingsDirty: false,
 };
 
 const app = new App({ name: "Codex Bridge Control Center", version: "1.0.0" }, {});
+const REFRESH_COOLDOWN = 2500;
+let lastRefreshAt = -Infinity;
+let refreshInFlight;
+let pollTimer;
+let pollingEnabled = false;
 
 function t(key) {
   return (I18N[state.lang] || I18N.en)[key] || key;
@@ -253,6 +259,19 @@ function syncFormFromData() {
     state.formCustomModel = "";
   }
   state.formEffort = cfg.model_reasoning_effort || cfg.modelReasoningEffort || "";
+  state.settingsDirty = false;
+}
+
+function isThreadRunning(th) {
+  return (th?.status?.type ?? th?.status) === "active" ||
+    th?.liveStatus === "active" || Boolean(th?.activeTurnId);
+}
+
+function readerThreadChanged(previous, next) {
+  return previous?.updatedAt !== next?.updatedAt ||
+    previous?.isLoaded !== next?.isLoaded ||
+    JSON.stringify(previous?.status) !== JSON.stringify(next?.status) ||
+    isThreadRunning(previous) !== isThreadRunning(next);
 }
 
 function groupThreadsByProject(threads) {
@@ -276,7 +295,7 @@ function groupThreadsByProject(threads) {
     group.threads.push(th);
     const ts = Number(th.updatedAt || th.createdAt || 0);
     if (ts > group.latestAt) group.latestAt = ts;
-    if (th.liveStatus === "active" || Boolean(th.activeTurnId)) group.runningCount += 1;
+    if (isThreadRunning(th)) group.runningCount += 1;
     if (th.isLoaded) group.loadedCount += 1;
   }
   const groups = Array.from(map.values());
@@ -299,7 +318,7 @@ function initDefaultExpanded(threads) {
   state._expandInitialized = true;
 }
 
-function applyOverview(payload, { append = false } = {}) {
+function applyOverview(payload, { append = false, silent = false } = {}) {
   if (!payload || typeof payload !== "object") return;
   if (append && state.data) {
     const seen = new Set((state.data.threads || []).map((x) => x.id));
@@ -324,8 +343,10 @@ function applyOverview(payload, { append = false } = {}) {
   }
   state.loading = false;
   initDefaultExpanded(state.data.threads || []);
-  syncFormFromData();
-  render();
+  if (!silent || (!state.settingsDirty && state.tab !== "settings")) syncFormFromData();
+  if (silent) renderSilentOverview();
+  else render();
+  schedulePoll();
 }
 
 async function callAppTool(name, args = {}) {
@@ -346,27 +367,91 @@ async function callAppTool(name, args = {}) {
   return res;
 }
 
-async function refresh() {
-  state.busy = true;
-  render();
+async function refresh({ silent = false, forceReader = false } = {}) {
+  if (silent && (refreshInFlight || state.busy || state.loadingMore)) return;
+  // An explicit refresh must still run after a background request, e.g. after
+  // the user changes filters or performs an action.
+  while (refreshInFlight) await refreshInFlight;
+  const request = fetchOverview({ silent, forceReader });
+  refreshInFlight = request;
   try {
-    const overview = await callAppTool("codex_ui_overview", {
-      limit: 50,
-      archived: state.archived,
-      allProviders: true,
-      includeSubagents: state.includeSubagents,
-    });
-    applyOverview(overview, { append: false });
-  } catch (err) {
-    state.loading = false;
-    setToast(err.message, "error");
+    await request;
   } finally {
-    state.busy = false;
-    render();
+    refreshInFlight = null;
+    schedulePoll();
   }
 }
 
+async function fetchOverview({ silent, forceReader }) {
+  const { archived, includeSubagents } = state;
+  if (!silent) {
+    state.busy = true;
+    render();
+  }
+  try {
+    const overview = await callAppTool("codex_ui_overview", {
+      // Keep previously loaded pages visible during background updates.
+      limit: silent ? Math.max(50, state.data?.threads?.length ?? 0) : 50,
+      archived,
+      allProviders: true,
+      includeSubagents,
+    });
+    if (archived !== state.archived || includeSubagents !== state.includeSubagents ||
+        (silent && (state.busy || state.loadingMore))) return;
+    const id = state.inspectedThreadId;
+    const previous = state.data?.threads?.find((th) => th.id === id);
+    const next = overview.threads?.find((th) => th.id === id);
+    if (overview.connected) lastRefreshAt = Date.now();
+    applyOverview(overview, { silent });
+    const updateReader = silent && (isThreadRunning(next || state.inspectedDetail?.thread) ||
+      readerThreadChanged(previous, next));
+    if (id != null && state.tab === "threads" && (forceReader || updateReader)) {
+      await inspectThread(id, { refresh: true, silent });
+    }
+  } catch (err) {
+    state.loading = false;
+    if (!silent || !state.data) setToast(err.message, "error");
+  } finally {
+    if (!silent) {
+      state.busy = false;
+      render();
+    }
+  }
+}
+
+function isVisible() {
+  return !document.hidden && document.visibilityState === "visible";
+}
+
+function schedulePoll() {
+  if (!pollingEnabled) return;
+  clearTimeout(pollTimer);
+  pollTimer = undefined;
+  if (!isVisible()) return;
+  const active = state.data?.threads?.some(isThreadRunning) || state.data?.pendingApprovals?.length;
+  pollTimer = setTimeout(() => {
+    pollTimer = undefined;
+    return refreshWhenVisible();
+  }, active ? 5000 : 15000);
+}
+
+async function refreshWhenVisible() {
+  if (!isVisible()) {
+    clearTimeout(pollTimer);
+    pollTimer = undefined;
+    return;
+  }
+  if (refreshInFlight) return;
+  if (Date.now() - lastRefreshAt >= REFRESH_COOLDOWN) {
+    clearTimeout(pollTimer);
+    pollTimer = undefined;
+    await refresh({ silent: true });
+  }
+  if (pollTimer === undefined) schedulePoll();
+}
+
 async function loadMore() {
+  if (refreshInFlight) await refreshInFlight;
   const cursor = state.data?.nextCursor;
   if (!cursor || state.loadingMore) return;
   state.loadingMore = true;
@@ -403,9 +488,10 @@ async function openProjectInDesktop(projectPath) {
   }
 }
 
-async function inspectThread(threadId, { refresh = false } = {}) {
+async function inspectThread(threadId, { refresh = false, silent = false } = {}) {
   const changed = state.inspectedThreadId !== threadId;
   if (!changed && !refresh) return;
+  if (silent && (changed || state.inspectedDetail?.loading)) return;
   const request = ++state.readerRequest;
   if (changed) {
     state.selectedThread = state.data?.threads?.find((thread) => thread.id === threadId);
@@ -414,8 +500,10 @@ async function inspectThread(threadId, { refresh = false } = {}) {
   }
   state.inspectedThreadId = threadId;
   const previous = changed ? {} : state.inspectedDetail;
-  state.inspectedDetail = { ...previous, loading: true, error: null };
-  renderReaderRegion();
+  if (!silent) {
+    state.inspectedDetail = { ...previous, loading: true, error: null };
+    renderReaderRegion();
+  }
   if (changed) {
     document.querySelectorAll("[data-inspect]").forEach((row) => {
       const selected = row.dataset.inspect === threadId;
@@ -429,10 +517,10 @@ async function inspectThread(threadId, { refresh = false } = {}) {
     if (request !== state.readerRequest) return;
     state.inspectedDetail = detail;
   } catch (err) {
-    if (request !== state.readerRequest) return;
+    if (request !== state.readerRequest || silent) return;
     state.inspectedDetail = { ...previous, loading: false, error: err.message };
   }
-  renderReaderRegion();
+  renderReaderRegion({ stickToBottom: silent });
 }
 
 function closeReader() {
@@ -453,18 +541,21 @@ function closeReader() {
   focus?.focus({ preventScroll: true });
 }
 
-function renderReaderRegion() {
+function renderReaderRegion({ stickToBottom = false } = {}) {
   const region = document.getElementById("threads-reader");
   if (!region) return;
   const threadId = state.inspectedThreadId ?? "";
-  const top = region.dataset.thread === threadId ? (region.querySelector("#reader-scroll")?.scrollTop ?? 0) : 0;
+  const previous = region.dataset.thread === threadId ? region.querySelector("#reader-scroll") : null;
+  const top = previous?.scrollTop ?? 0;
+  const atBottom = stickToBottom && previous && previous.clientHeight > 0 &&
+    previous.scrollHeight - previous.clientHeight - top <= 48;
   const focusedTitle = region.contains(document.activeElement) && document.activeElement === region.querySelector("h2");
   region.dataset.thread = threadId;
   region.closest(".threads-layout").classList.toggle("has-selection", state.inspectedThreadId != null);
   region.innerHTML = renderReader();
   bindReaderEvents(region);
   const scroll = region.querySelector("#reader-scroll");
-  if (scroll) scroll.scrollTop = top;
+  if (scroll) scroll.scrollTop = atBottom ? scroll.scrollHeight - scroll.clientHeight : top;
   if (focusedTitle) region.querySelector("h2")?.focus({ preventScroll: true });
 }
 
@@ -546,10 +637,10 @@ function quotaColor(remainingPct) {
   return "var(--danger)";
 }
 
-function renderQuotaSection() {
+function renderQuotaContent() {
   const rl = state.data?.rateLimits?.rateLimits || state.data?.rateLimits;
   if (!rl || rl.error || (!rl.primary && !rl.secondary)) {
-    return `<div class="card"><div class="card-title">${esc(t("quotaTitle"))}</div><div class="brand-sub">${esc(t("quotaUnavailable"))}</div></div>`;
+    return `<div class="card-title">${esc(t("quotaTitle"))}</div><div class="brand-sub">${esc(t("quotaUnavailable"))}</div>`;
   }
 
   const windows = [];
@@ -584,13 +675,11 @@ function renderQuotaSection() {
 
   const planBadge = rl.planType ? `<span class="pill accent">${esc(rl.planType)}</span>` : "";
   return `
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">${esc(t("quotaTitle"))}</div>
-        ${planBadge}
-      </div>
-      ${rows}
-    </div>`;
+    <div class="card-head">
+      <div class="card-title">${esc(t("quotaTitle"))}</div>
+      ${planBadge}
+    </div>
+    ${rows}`;
 }
 
 function readerDate(value, full = false) {
@@ -739,9 +828,7 @@ function renderReader() {
   const title = listed?.name || detail.thread?.name || current.name || listed?.preview || detail.thread?.preview || current.preview || id;
   const cwd = listed?.cwd || detail.thread?.cwd || current.cwd;
   const model = listed?.model || detail.thread?.model || current.model;
-  const status = detail.thread?.status;
-  const running = listed ? listed.liveStatus === "active" || Boolean(listed.activeTurnId)
-    : (status?.type ?? status) === "active";
+  const running = isThreadRunning(listed || detail.thread || current);
   const archived = listed?.archived ?? state.selectedArchived ?? detail.thread?.archived;
   const button = (action, label, cls = "") => `<button class="btn sm ${cls}" data-thread-action="${action}" data-tid="${esc(id)}" ${state.busy || (action === "read" && detail.loading) ? "disabled" : ""}>${esc(label)}</button>`;
   const stats = detail.stats || {};
@@ -780,7 +867,7 @@ function renderReader() {
 function renderTaskRow(th, { showPath = false } = {}) {
   const title = th.name || th.preview || th.id;
   const selected = state.inspectedThreadId === th.id;
-  const running = th.liveStatus === "active" || Boolean(th.activeTurnId);
+  const running = isThreadRunning(th);
   const dot = running ? "running" : th.isLoaded ? "loaded" : "";
   const meta = [formatRelativeTime(th.updatedAt || th.createdAt), th.model, showPath && shortenPath(th.cwd)].filter(Boolean).join(" · ");
   return `<button class="task-row${selected ? " selected" : ""}" data-inspect="${esc(th.id)}" aria-current="${selected}" title="${esc(title)}">
@@ -831,7 +918,7 @@ function renderThreadsListContent() {
 
   const groupCards = groups
     .map((g) => {
-      const isOpen = Boolean(q) || state.expandedProjects.has(g.key);
+      const isOpen = Boolean(q) || g.runningCount > 0 || state.expandedProjects.has(g.key);
       return `
         <div class="project-group">
           <div class="project-header">
@@ -893,8 +980,10 @@ function renderThreadsRegion() {
     render();
     return;
   }
+  const top = region.scrollTop;
   region.innerHTML = renderThreadsListContent();
   bindThreadsRegionEvents(region);
+  region.scrollTop = top;
 }
 
 const DECISION_REQUESTS = new Set([
@@ -1012,7 +1101,7 @@ function renderSettingsTab() {
 
   return `
     <div class="grid">
-      ${renderQuotaSection()}
+      <div class="card" id="quota-region">${renderQuotaContent()}</div>
       <div class="card">
         <div class="card-title">${esc(t("settingsTitle"))}</div>
         <div class="form-grid">
@@ -1039,16 +1128,62 @@ function renderSettingsTab() {
 
 const BRAND_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="18" height="18"><g fill="none" stroke="currentColor" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"><path d="M62 42 82 22h13l11 11v13L77 75H63l-6-6"/><path d="M66 86 46 106H33L22 95V82l29-29h14l6 6" opacity="0.72"/></g></svg>`;
 
-function render() {
-  const root = document.getElementById("app");
-  if (!root) return;
-
+function overviewChrome() {
   const connected = Boolean(state.data?.connected);
   const modeLabel = state.data?.activeMode || state.data?.mode || "daemon";
   const version = state.data?.daemon?.appServerVersion || state.data?.daemon?.cliVersion || "";
   const approvalCount = (state.data?.pendingApprovals || []).length;
   const threadCount = (state.data?.threads || []).length;
-  const hasMore = Boolean(state.data?.nextCursor);
+  return {
+    subtitle: `${t("subtitle")}${version ? ` · v${version}` : ""}`,
+    connectionClass: `pill ${connected ? "ok" : "danger"}`,
+    connectionText: connected ? `${t("connected")} (${modeLabel})` : t("disconnected"),
+    threadBadge: `${threadCount}${state.data?.nextCursor ? "+" : ""}`,
+    approvalCount,
+  };
+}
+
+function renderSilentOverview() {
+  const body = document.getElementById("tab-content");
+  if (!body || body.dataset.tab !== state.tab) {
+    render();
+    return;
+  }
+
+  const chrome = overviewChrome();
+  document.getElementById("bridge-subtitle").textContent = chrome.subtitle;
+  document.getElementById("connection-status").className = chrome.connectionClass;
+  document.getElementById("connection-text").textContent = chrome.connectionText;
+  document.getElementById("thread-count").textContent = chrome.threadBadge;
+  const approvalBadge = document.getElementById("approval-count");
+  approvalBadge.textContent = chrome.approvalCount;
+  approvalBadge.classList.toggle("alert", chrome.approvalCount > 0);
+  const error = document.getElementById("overview-error");
+  error.hidden = !state.data?.error;
+  error.textContent = state.data?.error || "";
+
+  if (state.tab === "threads") {
+    renderThreadsRegion();
+    if (state.inspectedThreadId != null) renderReaderRegion({ stickToBottom: true });
+  } else if (state.tab === "settings") {
+    document.getElementById("quota-region").innerHTML = renderQuotaContent();
+  } else if (!body.contains(document.activeElement)) {
+    // Leave focused controls (including IME composition) alone. Keep drafts
+    // for the same approval even after focus has moved outside the form.
+    const fields = () => Array.from(body.querySelectorAll("[data-answer-form] input"));
+    const key = (input) => JSON.stringify([input.form.dataset.epoch, input.form.dataset.requestId, input.name]);
+    const drafts = new Map(fields().map((input) => [key(input), input.value]));
+    body.innerHTML = renderApprovalsTab();
+    for (const input of fields()) input.value = drafts.get(key(input)) ?? "";
+    bindApprovalEvents(body);
+  }
+}
+
+function render() {
+  const root = document.getElementById("app");
+  if (!root) return;
+
+  const chrome = overviewChrome();
 
   let bodyHtml = "";
   if (state.loading && !state.data) {
@@ -1071,13 +1206,13 @@ function render() {
           <div class="brand-icon">${BRAND_LOGO_SVG}</div>
           <div>
             <div class="brand-title">${esc(t("title"))}</div>
-            <div class="brand-sub">${esc(t("subtitle"))}${version ? ` · v${esc(version)}` : ""}</div>
+            <div class="brand-sub" id="bridge-subtitle">${esc(chrome.subtitle)}</div>
           </div>
         </div>
         <div class="topbar-actions">
-          <span class="pill ${connected ? "ok" : "danger"}">
+          <span id="connection-status" class="${chrome.connectionClass}">
             <span class="dot"></span>
-            ${esc(connected ? `${t("connected")} (${modeLabel})` : t("disconnected"))}
+            <span id="connection-text">${esc(chrome.connectionText)}</span>
           </span>
           <button id="lang-btn" class="btn sm">${state.lang === "zh" ? "EN" : "中文"}</button>
           <button id="refresh-btn" class="btn sm" ${state.busy ? "disabled" : ""}>${esc(t("refresh"))}</button>
@@ -1085,21 +1220,21 @@ function render() {
       </div>
 
       ${state.toast ? `<div class="toast ${esc(state.toast.kind)}">${esc(state.toast.message)}</div>` : ""}
-      ${state.data?.error ? `<div class="toast error">${esc(state.data.error)}</div>` : ""}
+      <div class="toast error" id="overview-error" ${state.data?.error ? "" : "hidden"}>${esc(state.data?.error)}</div>
 
       <div class="tabs">
         <button class="tab-btn ${state.tab === "threads" ? "active" : ""}" data-tab="threads">
-          ${esc(t("tabThreads"))} <span class="badge">${threadCount}${hasMore ? "+" : ""}</span>
+          ${esc(t("tabThreads"))} <span class="badge" id="thread-count">${chrome.threadBadge}</span>
         </button>
         <button class="tab-btn ${state.tab === "approvals" ? "active" : ""}" data-tab="approvals">
-          ${esc(t("tabApprovals"))} <span class="badge ${approvalCount > 0 ? "alert" : ""}">${approvalCount}</span>
+          ${esc(t("tabApprovals"))} <span id="approval-count" class="badge ${chrome.approvalCount > 0 ? "alert" : ""}">${chrome.approvalCount}</span>
         </button>
         <button class="tab-btn ${state.tab === "settings" ? "active" : ""}" data-tab="settings">
           ${esc(t("tabSettings"))}
         </button>
       </div>
 
-      ${bodyHtml}
+      <div id="tab-content" data-tab="${state.loading && !state.data ? "" : state.tab}">${bodyHtml}</div>
     </div>`;
 
   bindEvents(root);
@@ -1165,6 +1300,23 @@ function bindReaderEvents(container) {
   });
 }
 
+function bindApprovalEvents(root) {
+  const approvalEpoch = (el) => (el.dataset.epoch === "" ? undefined : Number(el.dataset.epoch));
+  root.querySelectorAll("[data-decision]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      respondApproval(btn.dataset.requestId, approvalEpoch(btn), { decision: btn.dataset.decision });
+    });
+  });
+
+  root.querySelectorAll("[data-answer-form]").forEach((form) => {
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const answers = Object.fromEntries(new FormData(form));
+      respondApproval(form.dataset.requestId, approvalEpoch(form), { answers });
+    });
+  });
+}
+
 function bindEvents(root) {
   root.querySelector("#refresh-btn")?.addEventListener("click", () => refresh());
   root.querySelector("#lang-btn")?.addEventListener("click", () => {
@@ -1175,6 +1327,8 @@ function bindEvents(root) {
   root.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.tab = btn.getAttribute("data-tab");
+      state._tabInitialized = true;
+      if (state.tab === "settings" && !state.settingsDirty) syncFormFromData();
       render();
     });
   });
@@ -1233,31 +1387,21 @@ function bindEvents(root) {
   const reader = root.querySelector("#threads-reader");
   if (reader) bindReaderEvents(reader);
 
-  const approvalEpoch = (el) => (el.dataset.epoch === "" ? undefined : Number(el.dataset.epoch));
-  root.querySelectorAll("[data-decision]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      respondApproval(btn.dataset.requestId, approvalEpoch(btn), { decision: btn.dataset.decision });
-    });
-  });
-
-  root.querySelectorAll("[data-answer-form]").forEach((form) => {
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const answers = Object.fromEntries(new FormData(form));
-      respondApproval(form.dataset.requestId, approvalEpoch(form), { answers });
-    });
-  });
+  bindApprovalEvents(root);
 
   root.querySelector("#model-select")?.addEventListener("change", (e) => {
+    state.settingsDirty = true;
     state.formModel = e.target.value;
     render();
   });
 
   root.querySelector("#custom-model-input")?.addEventListener("input", (e) => {
+    state.settingsDirty = true;
     state.formCustomModel = e.target.value;
   });
 
   root.querySelector("#effort-select")?.addEventListener("change", (e) => {
+    state.settingsDirty = true;
     state.formEffort = e.target.value;
   });
 
@@ -1271,7 +1415,7 @@ app.ontoolinput = () => {
 };
 
 app.ontoolresult = (result) => {
-  if (result?.structuredContent) {
+  if (result?.structuredContent && (state.loading || lastRefreshAt === -Infinity)) {
     applyOverview(result.structuredContent);
   }
 };
@@ -1305,9 +1449,11 @@ async function boot() {
     if (ctx?.locale) {
       state.lang = ctx.locale.toLowerCase().startsWith("zh") ? "zh" : "en";
     }
-    if (!state.data) {
-      await refresh();
-    }
+    pollingEnabled = true;
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    window.addEventListener("focus", refreshWhenVisible);
+    window.addEventListener("pageshow", refreshWhenVisible);
+    await refresh({ silent: true });
   } catch (err) {
     state.loading = false;
     setToast(`Host bridge error: ${err.message}`, "error");

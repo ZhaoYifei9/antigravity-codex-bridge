@@ -60,6 +60,8 @@ html, body {
   gap: 14px;
 }
 
+#tab-content[data-tab="threads"] { display: contents; }
+
 .topbar {
   display: flex;
   align-items: center;

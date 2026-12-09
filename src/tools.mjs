@@ -614,7 +614,8 @@ async function buildUiOverview(
       ...compact,
       isLoaded: loadedSet.has(compact.id),
       activeTurnId: live?.activeTurnId || null,
-      liveStatus: live?.status || null,
+      liveStatus: live?.status ?? (compact.status?.type ??
+        (typeof compact.status === "string" ? compact.status : null)),
     };
   });
 

@@ -121,6 +121,36 @@ describe("antigravity-codex-bridge end-to-end suite", () => {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   });
 
+  it("shows shared daemon activity even when the bridge did not start the turn", async () => {
+    const external = { id: "desktop-thread", cwd: "/work/desktop", updatedAt: 1, status: { type: "active" } };
+    mockServer.threads.set(external.id, external);
+    try {
+      assert.equal(client.threads.has(external.id), false);
+      const { parsed } = await callTool("codex_ui_overview");
+      const thread = parsed.threads.find((th) => th.id === external.id);
+      assert.equal(thread.liveStatus, "active");
+      assert.equal(thread.activeTurnId, null);
+      // Exercise the UI's independent recognition of the daemon status, even
+      // if the connection-local live status says idle.
+      const olderProject = { ...thread, liveStatus: "idle" };
+      const html = vm.runInNewContext(loadUiSource() + `
+        state.data = { threads: [
+          ...Array.from({ length: 6 }, (_, i) => ({ id: i, cwd: "/work/" + i, updatedAt: 100 + i })),
+          olderProject,
+        ] };
+        initDefaultExpanded(state.data.threads);
+        if (state.expandedProjects.has(olderProject.cwd)) throw new Error("Fixture must start collapsed");
+        state.inspectedThreadId = olderProject.id;
+        renderThreadsTab();
+      `, { navigator: { language: "en" }, App: class {}, renderMarkdown, olderProject });
+      assert.match(html, /data-toggle-project="\/work\/desktop" aria-expanded="true"/);
+      assert.match(html, /data-inspect="desktop-thread"[\s\S]*?status-dot running/);
+      assert.match(html, /data-thread-action="interrupt" data-tid="desktop-thread"/);
+    } finally {
+      mockServer.threads.delete(external.id);
+    }
+  });
+
   it("negotiates MCP initialize, resources/list, resources/read, and tools/list metadata", async () => {
     const init = await callMcp("initialize", { protocolVersion: "2025-06-18" });
     assert.equal(init.result.protocolVersion, "2025-06-18");
@@ -875,4 +905,181 @@ it("waits for Chinese IME composition and updates only the list region", () => {
   assert.equal(listUpdates, 0);
   events.get("compositionend")({ target: { value: "中文" } });
   assert.equal(listUpdates, 1);
+});
+
+it("silently refreshes cached UI on entry, focus and visibility without resetting search or reader scroll", async () => {
+  const events = new Map();
+  const inputEvents = new Map();
+  const timers = new Map();
+  const calls = [];
+  let now = 10000;
+  let timerId = 0;
+  let fullRenders = 0;
+  let readerHeight = 500;
+  const thread = { id: "thread", name: "中文任务", updatedAt: 1, status: { type: "idle" } };
+  let overview = { connected: true, threads: [thread], pendingApprovals: [] };
+  let unblock;
+  const search = { value: "", addEventListener: (type, cb) => inputEvents.set(type, cb) };
+  const list = {
+    scrollTop: 110,
+    querySelector: () => null, querySelectorAll: () => [],
+    set innerHTML(_html) { this.scrollTop = 0; },
+  };
+  let scroll = { scrollTop: 395, scrollHeight: readerHeight, clientHeight: 100 };
+  const reader = {
+    dataset: { thread: thread.id }, contains: () => false,
+    querySelector: (selector) => selector === "#reader-scroll" ? scroll : null,
+    querySelectorAll: () => [],
+    closest: () => ({ classList: { toggle() {} } }),
+    set innerHTML(_html) { scroll = { scrollTop: 0, scrollHeight: readerHeight, clientHeight: 100 }; },
+  };
+  const root = {
+    set innerHTML(_html) { fullRenders++; },
+    querySelectorAll: () => [],
+    querySelector: (selector) => nodes[selector.slice(1)] ?? null,
+  };
+  const nodes = {
+    app: root, "tab-content": { dataset: { tab: "threads" } },
+    "search-input": search, "threads-list-region": list, "threads-reader": reader,
+    "bridge-subtitle": {}, "connection-status": {}, "connection-text": {},
+    "thread-count": {}, "approval-count": { classList: { toggle() {} } }, "overview-error": {},
+    "quota-region": {},
+  };
+  const document = {
+    hidden: false, visibilityState: "visible", activeElement: search,
+    addEventListener: (type, cb) => events.set(type, cb),
+    getElementById: (id) => id === "reader-scroll" ? scroll : nodes[id] ?? null,
+  };
+  const ui = vm.runInNewContext(loadUiSource() + `
+    ({ boot, state, refresh, setReader: () => { state.inspectedThreadId = "thread"; } })
+  `, {
+    navigator: { language: "en" }, renderMarkdown, document,
+    window: { addEventListener: (type, cb) => events.set(type, cb) },
+    Date: class extends Date { static now() { return now; } },
+    setTimeout: (cb, delay) => { timers.set(++timerId, { cb, delay }); return timerId; },
+    clearTimeout: (id) => timers.delete(id),
+    App: class {
+      async connect() { this.ontoolresult({ structuredContent: overview }); }
+      getHostContext() { return {}; }
+      async callServerTool({ name, arguments: args }) {
+        calls.push([name, args]);
+        if (name === "codex_ui_overview" && unblock) await unblock;
+        if (name === "codex_ui_thread_action") readerHeight += 150;
+        return { structuredContent: name === "codex_ui_overview" ? overview :
+          { thread: overview.threads[0], turns: [] } };
+      }
+    },
+  });
+
+  await ui.boot();
+  assert.equal(calls.length, 1, "boot fetches even after receiving cached host data");
+  assert.deepEqual([...timers.values()].map((timer) => timer.delay), [15000]);
+  const rendersAtBoot = fullRenders;
+  ui.setReader();
+  search.value = "拼";
+  inputEvents.get("compositionstart")();
+  inputEvents.get("input")({ target: search, isComposing: true });
+
+  await events.get("focus")();
+  await events.get("visibilitychange")();
+  assert.equal(calls.length, 1, "cooldown deduplicates foreground events");
+
+  document.hidden = true;
+  document.visibilityState = "hidden";
+  await events.get("visibilitychange")();
+  assert.equal(timers.size, 0);
+  now += 3000;
+  await events.get("pageshow")();
+  assert.equal(calls.length, 1, "hidden plugin does not refresh");
+
+  overview = { ...overview, threads: [{ ...thread, status: { type: "active" } }] };
+  document.hidden = false;
+  document.visibilityState = "visible";
+  let resolve;
+  unblock = new Promise((done) => { resolve = done; });
+  const foreground = events.get("visibilitychange")();
+  assert.equal(ui.state.busy, false);
+  await events.get("focus")();
+  assert.equal(calls.length, 2, "foreground events do not overlap requests");
+  resolve();
+  await foreground;
+  unblock = null;
+  assert.equal(calls[2][0], "codex_ui_thread_action");
+  assert.equal(calls[2][1].threadId, thread.id);
+  assert.equal(scroll.scrollTop, 550, "reader near the bottom stays at the bottom");
+  assert.equal(list.scrollTop, 110);
+  assert.equal(fullRenders, rendersAtBoot, "silent refresh never replaces the search node");
+  assert.equal(document.activeElement, search);
+  assert.equal(search.value, "拼");
+  assert.equal(ui.state.search, "", "refresh did not prematurely commit IME input");
+  assert.deepEqual([...timers.values()].map((timer) => timer.delay), [5000]);
+
+  scroll.scrollTop = 125;
+  now += 5000;
+  const [id, timer] = [...timers.entries()][0];
+  timers.delete(id);
+  await timer.cb();
+  assert.equal(calls.length, 5, "poll reloads details while the thread stays active");
+  assert.equal(scroll.scrollTop, 125, "reading above the bottom keeps the current position");
+  overview = { ...overview, threads: [thread] };
+  now += 3000;
+  await events.get("focus")();
+  assert.equal(calls.length, 7);
+  overview = { ...overview, threads: [{ ...thread, updatedAt: 2 }] };
+  now += 3000;
+  await events.get("focus")();
+  assert.equal(calls.length, 9, "updatedAt alone refreshes the idle reader");
+  now += 3000;
+  await events.get("focus")();
+  assert.equal(calls.length, 10, "unchanged idle reader does not refetch");
+  await ui.refresh({ silent: true, forceReader: true });
+  assert.equal(calls.length, 12, "forceReader refetches unchanged details");
+
+  ui.state.tab = nodes["tab-content"].dataset.tab = "settings";
+  ui.state.formModel = "__custom__";
+  ui.state.formCustomModel = "unsaved-model";
+  ui.state.formEffort = "high";
+  overview = { ...overview, config: { model: "saved-model" }, pendingApprovals: [{ id: 1 }],
+    rateLimits: { primary: { usedPercent: 25 } } };
+  now += 3000;
+  await events.get("focus")();
+  assert.equal(fullRenders, rendersAtBoot);
+  assert.equal(ui.state.formCustomModel, "unsaved-model");
+  assert.equal(ui.state.formEffort, "high");
+  assert.match(nodes["quota-region"].innerHTML, /75%/);
+  assert.deepEqual([...timers.values()].map((timer) => timer.delay), [5000]);
+
+  ui.state.tab = "approvals";
+  const approval = {
+    id: 1, epoch: 2, method: "item/tool/requestUserInput",
+    params: { questions: [{ id: "answer", question: "Continue?" }] },
+  };
+  overview = { ...overview, pendingApprovals: [approval] };
+  const field = (epoch, value) => ({ name: "answer", value, form: { dataset: { epoch, requestId: "1" } } });
+  let input = field("2", "未提交");
+  let approvalRenders = 0;
+  nodes["tab-content"] = {
+    dataset: { tab: "approvals" },
+    contains: (element) => element === input,
+    querySelectorAll: (selector) => selector === "[data-answer-form] input" ? [input] : [],
+    set innerHTML(html) {
+      approvalRenders++;
+      assert.match(html, /Continue\?/);
+      input = field(String(overview.pendingApprovals[0].epoch), "");
+    },
+  };
+  document.activeElement = input;
+  now += 3000;
+  await events.get("focus")();
+  assert.equal(approvalRenders, 0, "focused approval inputs are left untouched");
+  assert.equal(input.value, "未提交");
+  document.activeElement = null;
+  now += 3000;
+  await events.get("focus")();
+  assert.equal(approvalRenders, 1);
+  assert.equal(input.value, "未提交", "draft survives losing focus");
+  overview = { ...overview, pendingApprovals: [{ ...approval, epoch: 3 }] };
+  now += 3000;
+  await events.get("focus")();
+  assert.equal(input.value, "", "an ID reused in a new epoch does not inherit a draft");
 });
