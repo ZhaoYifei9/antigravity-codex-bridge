@@ -332,24 +332,31 @@ function initDefaultExpanded(threads) {
   state._expandInitialized = true;
 }
 
+function dedupeThreads(threads) {
+  const byId = new Map();
+  for (const thread of threads) {
+    const current = byId.get(thread.id);
+    if (!current) {
+      byId.set(thread.id, thread);
+      continue;
+    }
+    const newer = Number(thread.updatedAt ?? thread.createdAt ?? 0) >
+      Number(current.updatedAt ?? current.createdAt ?? 0);
+    const [preferred, other] = newer ? [thread, current] : [current, thread];
+    byId.set(thread.id, {
+      ...preferred,
+      isLoaded: Boolean(preferred.isLoaded || other.isLoaded),
+      activeTurnId: preferred.activeTurnId || other.activeTurnId || null,
+    });
+  }
+  return Array.from(byId.values());
+}
+
 function applyOverview(payload, { append = false, silent = false } = {}) {
   if (!payload || typeof payload !== "object") return;
-  if (append && state.data) {
-    const seen = new Set((state.data.threads || []).map((x) => x.id));
-    const merged = [...(state.data.threads || [])];
-    for (const th of payload.threads || []) {
-      if (!seen.has(th.id)) {
-        seen.add(th.id);
-        merged.push(th);
-      }
-    }
-    state.data = {
-      ...payload,
-      threads: merged,
-    };
-  } else {
-    state.data = payload;
-  }
+  const incoming = payload.threads || [];
+  const threads = append ? [...(state.data?.threads || []), ...incoming] : incoming;
+  state.data = { ...payload, threads: dedupeThreads(threads) };
 
   if (payload.initialTab && !state._tabInitialized) {
     state.tab = payload.initialTab;

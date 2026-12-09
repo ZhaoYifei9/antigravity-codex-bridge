@@ -237,8 +237,8 @@ export function compactThread(t) {
     forkedFromId: t.forkedFromId || null,
     archived: Boolean(t.archived),
     ephemeral: Boolean(t.ephemeral),
-    createdAt: t.createdAt || null,
-    updatedAt: t.updatedAt || null,
+    createdAt: t.createdAt ?? null,
+    updatedAt: t.updatedAt ?? null,
   };
 }
 

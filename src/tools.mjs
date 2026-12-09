@@ -556,6 +556,41 @@ async function safeRpc(client, method, params) {
   }
 }
 
+function threadActivityPriority(thread) {
+  const status = thread.status?.type ?? thread.status;
+  if (status === "active" || status === "running" ||
+      thread.liveStatus === "active" || thread.liveStatus === "running" || thread.activeTurnId) {
+    return 2;
+  }
+  return thread.isLoaded ? 1 : 0;
+}
+
+function dedupeThreadsById(threads) {
+  const byId = new Map();
+  for (const thread of threads) {
+    const entry = byId.get(thread.id);
+    if (!entry) {
+      byId.set(thread.id, { preferred: thread, merged: thread });
+      continue;
+    }
+
+    // Compare the original winners so flags borrowed from older rollouts do not break ties.
+    const current = entry.preferred;
+    const currentTime = Number(current.updatedAt ?? current.createdAt ?? 0);
+    const newTime = Number(thread.updatedAt ?? thread.createdAt ?? 0);
+    if (newTime > currentTime ||
+        (newTime === currentTime && threadActivityPriority(thread) > threadActivityPriority(current))) {
+      entry.preferred = thread;
+    }
+    entry.merged = {
+      ...entry.preferred,
+      isLoaded: Boolean(entry.merged.isLoaded || thread.isLoaded),
+      activeTurnId: entry.preferred.activeTurnId || entry.merged.activeTurnId || thread.activeTurnId || null,
+    };
+  }
+  return Array.from(byId.values(), ({ merged }) => merged);
+}
+
 async function buildUiOverview(
   client,
   { limit = 50, cursor = null, archived = false, allProviders = true, includeSubagents = false } = {}
@@ -610,17 +645,17 @@ async function buildUiOverview(
       : [];
   const loadedSet = new Set(loadedIds);
 
-  const threads = rawThreads.map((t) => {
+  const threads = dedupeThreadsById(rawThreads.map((t) => {
     const compact = compactThread(t);
     const live = client.threads.get(compact.id);
     return {
       ...compact,
-      isLoaded: loadedSet.has(compact.id),
-      activeTurnId: live?.activeTurnId || null,
+      isLoaded: Boolean(t.isLoaded || loadedSet.has(compact.id)),
+      activeTurnId: live?.activeTurnId || t.activeTurnId || null,
       liveStatus: live?.status ?? (compact.status?.type ??
         (typeof compact.status === "string" ? compact.status : null)),
     };
-  });
+  }));
 
   const models = Array.isArray(modelsRes.data?.data)
     ? modelsRes.data.data.map((m) => ({
@@ -1124,7 +1159,7 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
       if (args.cursor) params.cursor = args.cursor;
 
       const res = await client.request("thread/list", params);
-      let list = Array.isArray(res?.data) ? res.data.map(compactThread) : [];
+      let list = Array.isArray(res?.data) ? dedupeThreadsById(res.data).map(compactThread) : [];
       if (args.parentThreadId) {
         list = list.filter((t) => t.parentThreadId === args.parentThreadId);
       }

@@ -915,6 +915,84 @@ it("returns session-wide reader stats and lightweight item metadata with a twent
   });
 });
 
+it("deduplicates thread/list rollout records in the list and overview tools", async () => {
+  const list = {
+    nextCursor: "next-page",
+    data: [
+      { id: "rollover", name: "Old rollout", updatedAt: "9", isLoaded: true, activeTurnId: "turn-old" },
+      { id: "tied", name: "Idle rollout", createdAt: 30 },
+      { id: "rollover", name: "New rollout", updatedAt: "20" },
+      { id: "tied", name: "Active rollout", updatedAt: 30, status: { type: "active" } },
+      { id: "tied", name: "Later active rollout", updatedAt: 30, status: "running" },
+      { id: "zero", name: "Explicit zero", updatedAt: 0, createdAt: 100 },
+      { id: "zero", name: "Newer by creation time", createdAt: 1 },
+      { id: "loaded", name: "First fresh rollout", updatedAt: 50 },
+      { id: "loaded", name: "Stale loaded rollout", updatedAt: 40, isLoaded: true },
+      { id: "loaded", name: "Fresh loaded rollout", updatedAt: 50, isLoaded: true },
+    ],
+  };
+  const client = {
+    ensureConnected: async () => {},
+    getDaemonVersion: async () => null,
+    getPendingApprovals: () => [],
+    request: async (method) => {
+      if (method === "thread/list") return list;
+      if (method === "thread/loaded/list") return { data: ["tied"] };
+      return {};
+    },
+    threads: new Map(),
+  };
+
+  const expectedNames = ["New rollout", "Active rollout", "Newer by creation time", "Fresh loaded rollout"];
+  const { data } = await executeTool(client, "codex_list_threads");
+  assert.deepEqual(data.data.map((thread) => thread.name), expectedNames);
+  assert.equal(data.nextCursor, list.nextCursor);
+
+  for (const tool of ["codex_ui_overview", "codex_control_center"]) {
+    const { structuredContent: overview } = await executeTool(client, tool);
+    assert.deepEqual(overview.threads.map((thread) => thread.name), expectedNames);
+    assert.equal(overview.threads[0].updatedAt, "20");
+    assert.equal(overview.threads[0].isLoaded, true);
+    assert.equal(overview.threads[0].activeTurnId, "turn-old");
+    assert.equal(overview.threads[1].isLoaded, true);
+    assert.equal(overview.nextCursor, list.nextCursor);
+  }
+});
+
+it("deduplicates overview replacements and appended pages without overwriting newer rollouts", () => {
+  const { applyOverview, state } = vm.runInNewContext(loadUiSource() + `
+    render = renderSilentOverview = schedulePoll = () => {};
+    ({ applyOverview, state });
+  `, { navigator: { language: "en" }, App: class {}, renderMarkdown });
+  const rows = () => Array.from(state.data.threads, ({ id, name, isLoaded, activeTurnId }) =>
+    [id, name, isLoaded, activeTurnId]);
+
+  const old = { id: "a", name: "Old", updatedAt: 9, isLoaded: true, activeTurnId: "turn-old" };
+  const current = { id: "a", name: "Current", updatedAt: "20", activeTurnId: "turn-current" };
+  const other = { id: "b", name: "Other", createdAt: 10, isLoaded: true };
+  applyOverview({ threads: [old, other, current], nextCursor: "page-2" });
+  assert.deepEqual(rows(), [
+    ["a", "Current", true, "turn-current"],
+    ["b", "Other", true, undefined],
+  ]);
+
+  applyOverview({ threads: [
+    old,
+    { id: "b", name: "Updated", updatedAt: 11, activeTurnId: "turn-next" },
+    { id: "c", name: "New to the list", createdAt: 3 },
+    { id: "c", name: "Stale duplicate", createdAt: 2, isLoaded: true, activeTurnId: "turn-c" },
+  ], nextCursor: "page-3" }, { append: true });
+  assert.deepEqual(rows(), [
+    ["a", "Current", true, "turn-current"],
+    ["b", "Updated", true, "turn-next"],
+    ["c", "New to the list", true, "turn-c"],
+  ]);
+  assert.equal(state.data.nextCursor, "page-3");
+
+  applyOverview({ threads: [current, old] }, { silent: true });
+  assert.deepEqual(rows(), [["a", "Current", true, "turn-current"]]);
+});
+
 it("renders escaped Markdown blocks and inlines and only accepts HTTP(S) links", () => {
   const html = renderMarkdown([
     "# Heading", "#### Detail", "", "- first", "  * nested", "- second", "", "1. one", "2. two", "",
