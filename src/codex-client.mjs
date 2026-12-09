@@ -56,6 +56,14 @@ export function resolveCodexBin() {
 
 export function summarizeItem(item) {
   if (!item || typeof item !== "object") return null;
+  return {
+    ...summarizeItemContent(item),
+    startedAtMs: item.startedAtMs ?? null,
+    completedAtMs: item.completedAtMs ?? null,
+  };
+}
+
+function summarizeItemContent(item) {
   switch (item.type) {
     case "agentMessage":
       return {
@@ -74,7 +82,12 @@ export function summarizeItem(item) {
       ).length;
       return { type: "userMessage", id: item.id || null, text, imageCount };
     }
-    case "commandExecution":
+    case "commandExecution": {
+      const output = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : "";
+      const command = String(item.command ?? "").trim();
+      const actionKind = item.commandActions?.[0]?.type ??
+        (/^(?:rg|grep|ag|find|fd)\b/.test(command) ? "search" :
+          /^(?:cat|sed|head|tail|less|ls|bat)\b/.test(command) ? "read" : "command");
       return {
         type: "commandExecution",
         id: item.id || null,
@@ -83,10 +96,30 @@ export function summarizeItem(item) {
         status: item.status,
         exitCode: item.exitCode ?? null,
         durationMs: item.durationMs ?? null,
+        actionKind,
+        outputLines: output ? output.replace(/(?:\r\n|\r|\n)$/, "").split(/\r\n|\r|\n/).length : 0,
         outputPreview:
           typeof item.aggregatedOutput === "string"
             ? item.aggregatedOutput.slice(-1500)
             : null,
+      };
+    }
+    case "collabAgentToolCall":
+      return {
+        type: item.type,
+        id: item.id || null,
+        tool: item.tool ?? null,
+        status: item.status ?? null,
+        agentName: item.agentName ?? null,
+        prompt: item.prompt ?? null,
+      };
+    case "webSearch":
+      return {
+        type: item.type,
+        id: item.id || null,
+        tool: item.tool ?? null,
+        status: item.status ?? null,
+        query: item.query ?? null,
       };
     case "fileChange":
       return {
@@ -110,6 +143,7 @@ export function summarizeItem(item) {
       return {
         type: "mcpToolCall",
         id: item.id || null,
+        durationMs: item.durationMs ?? null,
         server: item.server,
         tool: item.tool,
         status: item.status,

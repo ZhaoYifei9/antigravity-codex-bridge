@@ -3,9 +3,38 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import { renderMarkdown } from "./markdown.js";
 
 const I18N = {
   en: {
+    readerEmpty: "Select a conversation",
+    readerHint: "Read its replies and follow each turn’s work here.",
+    readerLabel: "Conversation reader",
+    backToList: "Back to list",
+    refreshDetail: "Refresh details",
+    noTurns: "No turns recorded yet.",
+    expandPrompt: "Expand full message",
+    collapsePrompt: "Collapse",
+    you: "You",
+    imageCount: "{n} attachment(s)",
+    latest: "Latest",
+    idle: "Idle",
+    execution: "Execution",
+    stepCount: "{n} step(s)",
+    commandCount: "{n} command(s)",
+    questionCount: "{n} turn(s)",
+    toolCount: "{n} tool call(s)",
+    lineCount: "{n} lines",
+    stepReasoning: "Reasoning",
+    stepCommentary: "Update",
+    stepPlan: "Plan",
+    stepRan: "Ran",
+    stepRead: "Read",
+    stepEdited: "Edited",
+    stepSearch: "Search",
+    stepSpawn: "Spawned agent",
+    stepAgent: "Agent",
+    stepFailed: "Failed",
     title: "Codex Bridge",
     subtitle: "Shared Daemon Control Center",
     connected: "Connected",
@@ -27,8 +56,6 @@ const I18N = {
     loadingMore: "Loading...",
     loaded: "Loaded",
     running: "Running",
-    inspect: "Inspect",
-    hide: "Hide",
     compact: "Compact",
     interrupt: "Interrupt",
     archive: "Archive",
@@ -58,6 +85,34 @@ const I18N = {
     actionDone: "Action completed.",
   },
   zh: {
+    readerEmpty: "选择一个会话",
+    readerHint: "在这里阅读回复，也可以展开查看每一轮的执行过程。",
+    readerLabel: "会话阅读器",
+    backToList: "返回列表",
+    refreshDetail: "刷新详情",
+    noTurns: "这个会话还没有对话记录。",
+    expandPrompt: "展开完整内容",
+    collapsePrompt: "收起",
+    you: "你",
+    imageCount: "{n} 张图片",
+    latest: "最新",
+    idle: "空闲",
+    execution: "执行过程",
+    stepCount: "{n} 步",
+    commandCount: "{n} 个命令",
+    questionCount: "{n} 次提问",
+    toolCount: "{n} 次工具调用",
+    lineCount: "{n} 行",
+    stepReasoning: "推理",
+    stepCommentary: "进度",
+    stepPlan: "计划",
+    stepRan: "执行命令",
+    stepRead: "读取",
+    stepEdited: "改动文件",
+    stepSearch: "搜索",
+    stepSpawn: "派发子代理",
+    stepAgent: "子代理",
+    stepFailed: "失败",
     title: "Codex Bridge",
     subtitle: "本机共享 Daemon 控制台",
     connected: "已连接",
@@ -79,8 +134,6 @@ const I18N = {
     loadingMore: "加载中...",
     loaded: "已加载",
     running: "运行中",
-    inspect: "详情",
-    hide: "收起",
     compact: "压缩",
     interrupt: "打断",
     archive: "归档",
@@ -127,6 +180,10 @@ const state = {
   _expandInitialized: false,
   inspectedThreadId: null,
   inspectedDetail: null,
+  selectedThread: null,
+  selectedArchived: null,
+  readerRequest: 0,
+  readerFolds: new Map(),
   formModel: "",
   formCustomModel: "",
   formEffort: "",
@@ -346,26 +403,69 @@ async function openProjectInDesktop(projectPath) {
   }
 }
 
-async function inspectThread(threadId) {
-  if (state.inspectedThreadId === threadId) {
-    state.inspectedThreadId = null;
-    state.inspectedDetail = null;
-    renderThreadsRegion();
-    return;
+async function inspectThread(threadId, { refresh = false } = {}) {
+  const changed = state.inspectedThreadId !== threadId;
+  if (!changed && !refresh) return;
+  const request = ++state.readerRequest;
+  if (changed) {
+    state.selectedThread = state.data?.threads?.find((thread) => thread.id === threadId);
+    state.selectedArchived = state.selectedThread?.archived ?? state.archived;
+    state.readerFolds.clear();
   }
   state.inspectedThreadId = threadId;
-  state.inspectedDetail = { loading: true };
-  renderThreadsRegion();
-  try {
-    const detail = await callAppTool("codex_ui_thread_action", {
-      action: "read",
-      threadId,
+  const previous = changed ? {} : state.inspectedDetail;
+  state.inspectedDetail = { ...previous, loading: true, error: null };
+  renderReaderRegion();
+  if (changed) {
+    document.querySelectorAll("[data-inspect]").forEach((row) => {
+      const selected = row.dataset.inspect === threadId;
+      row.classList.toggle("selected", selected);
+      row.setAttribute("aria-current", String(selected));
     });
+    document.querySelector("#threads-reader h2")?.focus({ preventScroll: true });
+  }
+  try {
+    const detail = await callAppTool("codex_ui_thread_action", { action: "read", threadId });
+    if (request !== state.readerRequest) return;
     state.inspectedDetail = detail;
   } catch (err) {
-    state.inspectedDetail = { error: err.message };
+    if (request !== state.readerRequest) return;
+    state.inspectedDetail = { ...previous, loading: false, error: err.message };
   }
-  renderThreadsRegion();
+  renderReaderRegion();
+}
+
+function closeReader() {
+  const previous = state.inspectedThreadId;
+  state.readerRequest++;
+  state.inspectedThreadId = null;
+  state.inspectedDetail = null;
+  state.selectedThread = null;
+  state.selectedArchived = null;
+  state.readerFolds.clear();
+  renderReaderRegion();
+  let focus = document.getElementById("search-input");
+  document.querySelectorAll("[data-inspect]").forEach((row) => {
+    row.classList.remove("selected");
+    row.setAttribute("aria-current", "false");
+    if (row.dataset.inspect === previous) focus = row;
+  });
+  focus?.focus({ preventScroll: true });
+}
+
+function renderReaderRegion() {
+  const region = document.getElementById("threads-reader");
+  if (!region) return;
+  const threadId = state.inspectedThreadId ?? "";
+  const top = region.dataset.thread === threadId ? (region.querySelector("#reader-scroll")?.scrollTop ?? 0) : 0;
+  const focusedTitle = region.contains(document.activeElement) && document.activeElement === region.querySelector("h2");
+  region.dataset.thread = threadId;
+  region.closest(".threads-layout").classList.toggle("has-selection", state.inspectedThreadId != null);
+  region.innerHTML = renderReader();
+  bindReaderEvents(region);
+  const scroll = region.querySelector("#reader-scroll");
+  if (scroll) scroll.scrollTop = top;
+  if (focusedTitle) region.querySelector("h2")?.focus({ preventScroll: true });
 }
 
 async function runThreadAction(action, threadId) {
@@ -379,7 +479,13 @@ async function runThreadAction(action, threadId) {
       render();
       return;
     }
+    if (state.inspectedThreadId === threadId && ["archive", "unarchive"].includes(action)) {
+      closeReader();
+    }
     await refresh();
+    if (state.inspectedThreadId === threadId && ["interrupt", "compact"].includes(action)) {
+      await inspectThread(threadId, { refresh: true });
+    }
   } catch (err) {
     setToast(err.message, "error");
     state.busy = false;
@@ -487,81 +593,204 @@ function renderQuotaSection() {
     </div>`;
 }
 
-function renderInspectorDrawer(threadId) {
-  if (state.inspectedThreadId !== threadId) return "";
-  if (state.inspectedDetail?.loading) {
-    return `<div class="drawer"><div class="brand-sub">Loading...</div></div>`;
+function readerDate(value, full = false) {
+  const ms = readerTimeMs(value);
+  if (ms == null) return "";
+  return new Intl.DateTimeFormat(state.lang === "zh" ? "zh-CN" : "en", {
+    ...(full ? { month: "short", day: "numeric" } : {}),
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  }).format(ms);
+}
+
+function readerTimeMs(value) {
+  if (value == null || value === "") return null;
+  const n = Number(value);
+  const ms = Number.isFinite(n) ? (n < 1e12 ? n * 1000 : n) : Date.parse(value);
+  return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? ms : null;
+}
+
+function readerDuration(ms) {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const seconds = Math.floor(ms / 1000);
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor(seconds / 60) % 60;
+  return h ? `${h}h${m ? `${m}m` : ""}` : m ? `${m}m${seconds % 60 ? `${seconds % 60}s` : ""}` : `${seconds}s`;
+}
+
+function readerTimestamp(item, fallback) {
+  const ms = item?.startedAtMs ?? item?.completedAtMs;
+  const date = new Date(ms ?? NaN);
+  const label = Number.isFinite(date.getTime()) ? readerDate(date.toISOString()) : readerDate(fallback);
+  return label ? `<time>${esc(label)}</time>` : "";
+}
+
+function renderExecutionStep(item, key) {
+  let label;
+  let tone = "muted";
+  let description;
+  let expanded = "";
+  switch (item.type) {
+    case "commandExecution": {
+      const kind = String(item.actionKind ?? "").toLowerCase();
+      label = kind === "search" ? t("stepSearch") : ["read", "listfiles", "list_files"].includes(kind) ? t("stepRead") : t("stepRan");
+      tone = "command";
+      description = item.command;
+      expanded = `<pre class="pre">${esc(item.command)}</pre>${item.outputPreview ? `<pre class="pre">${esc(item.outputPreview)}</pre>` : ""}`;
+      break;
+    }
+    case "fileChange": {
+      label = t("stepEdited");
+      tone = "edit";
+      const files = (item.changes || []).map((change) => change.path).filter(Boolean);
+      description = files.join(", ");
+      expanded = files.length ? `<pre class="pre">${esc(files.join("\n"))}</pre>` : "";
+      break;
+    }
+    case "reasoning":
+      label = t("stepReasoning");
+      description = (item.summary || []).join(" ");
+      break;
+    case "agentMessage":
+      label = t("stepCommentary");
+      description = item.text;
+      break;
+    case "plan":
+      label = t("stepPlan");
+      description = item.text;
+      break;
+    case "mcpToolCall":
+      label = "MCP";
+      tone = "tool";
+      description = [item.server, item.tool].filter(Boolean).join(" / ");
+      break;
+    case "collabAgentToolCall":
+      label = item.tool && !["spawnAgent", "spawn_agent"].includes(item.tool) ? t("stepAgent") : t("stepSpawn");
+      tone = "tool";
+      description = [item.agentName || item.tool, item.prompt].filter(Boolean).join(" · ");
+      break;
+    case "webSearch":
+      label = t("stepSearch");
+      tone = "command";
+      description = item.query;
+      break;
+    default:
+      label = item.type;
+      description = item.tool || item.text;
   }
-  if (state.inspectedDetail?.error) {
-    return `<div class="drawer"><div class="toast error">${esc(state.inspectedDetail.error)}</div></div>`;
+  if (!expanded && description && !["commandExecution", "fileChange"].includes(item.type)) {
+    expanded = `<div class="step-text">${esc(description)}</div>`;
   }
-  const turns = state.inspectedDetail?.turns || [];
-  return `
-    <div class="drawer">
-      ${
-        turns.length === 0
-          ? `<div class="brand-sub">No turns recorded yet.</div>`
-          : turns
-              .map((turn) => {
-                const items = (turn.items || [])
-                  .map((it) => {
-                    if (it.type === "userMessage") {
-                      return `<div><strong>User:</strong> ${esc(it.text)}</div>`;
-                    }
-                    if (it.type === "agentMessage") {
-                      return `<pre class="pre">${esc(it.text)}</pre>`;
-                    }
-                    if (it.type === "commandExecution") {
-                      return `<div class="mono" style="font-size:11px">$ ${esc(it.command)} (exit ${esc(it.exitCode)})</div>`;
-                    }
-                    if (it.type === "fileChange") {
-                      const files = (it.changes || []).map((c) => c.path).join(", ");
-                      return `<div class="mono" style="font-size:11px">Files: ${esc(files)}</div>`;
-                    }
-                    return `<div class="brand-sub">[${esc(it.type)}]</div>`;
-                  })
-                  .join("");
-                return `<div class="turn-box"><div class="card-meta"><span class="mono">${esc(turn.id)}</span><span>${esc(turn.status)}</span></div>${items}</div>`;
-              })
-              .join("")
-      }
+  const elapsed = item.durationMs ??
+    (item.startedAtMs != null && item.completedAtMs != null ? item.completedAtMs - item.startedAtMs : null);
+  const failed = item.status === "failed" || (item.exitCode != null && item.exitCode !== 0);
+  const meta = [failed ? t("stepFailed") : "", readerDuration(elapsed), item.outputLines != null ? t("lineCount").replace("{n}", item.outputLines) : ""].filter(Boolean).join(" · ");
+  const body = `<span class="step-label"><span class="step-dot"></span>${esc(label)}</span><span class="step-description">${esc(description || item.status || "")}</span><span class="step-meta">${esc(meta)}</span>`;
+  return expanded
+    ? `<details class="step ${failed ? "failed" : tone}" data-reader-fold="${esc(key)}"><summary class="step-row">${body}</summary><div class="step-expanded">${expanded}</div></details>`
+    : `<div class="step-row ${failed ? "failed" : tone}">${body}</div>`;
+}
+
+function renderReaderTurn(turn, index, isLast) {
+  const items = turn.items || [];
+  const turnKey = String(turn.id ?? index);
+  const prompts = items.filter((item) => item.type === "userMessage").map((item, i) => {
+    const text = item.text || "";
+    const folded = text.length > 600 || text.split(/\r\n?|\n/).length > 10;
+    const toggle = folded ? `<details class="prompt-toggle" data-reader-fold="${esc(turnKey)}:prompt:${i}"><summary><span class="prompt-show">${t("expandPrompt")}</span><span class="prompt-hide">${t("collapsePrompt")}</span></summary></details>` : "";
+    const images = item.imageCount ? `<div class="message-meta">${esc(t("imageCount").replace("{n}", item.imageCount))}</div>` : "";
+    return `<div class="reader-prompt">
+      <div class="message-meta">${t("you")} ${readerTimestamp(item, turn.startedAt)}</div>
+      <div class="prompt-bubble"><div class="md prompt-content">${renderMarkdown(text)}${images}</div>${toggle}</div>
     </div>`;
+  }).join("");
+  const answer = items.findLast((item) => item.type === "agentMessage" && item.phase === "final_answer") ??
+    items.findLast((item) => item.type === "agentMessage" && !item.phase);
+  const steps = items.filter((item) => item.type !== "userMessage" && item !== answer);
+  const running = ["inProgress", "running", "active"].includes(turn.status);
+  const duration = readerDuration(turn.durationMs ??
+    (turn.startedAt != null && turn.completedAt != null ? readerTimeMs(turn.completedAt) - readerTimeMs(turn.startedAt) : null));
+  const summary = [t("execution"), t("stepCount").replace("{n}", steps.length),
+    t("commandCount").replace("{n}", steps.filter((item) => item.type === "commandExecution").length),
+    duration && `⏱ ${duration}`].filter(Boolean).join(" · ");
+  const process = steps.length ? `<details class="execution" data-reader-fold="${esc(turnKey)}:execution"${isLast || running ? " open" : ""}>
+    <summary>${esc(summary)}</summary>
+    <div class="execution-steps">${steps.map((item, i) => renderExecutionStep(item, `${turnKey}:step:${item.id ?? i}`)).join("")}</div>
+  </details>` : "";
+  const error = turn.error ? `<div class="reader-note">${esc(turn.error.message ?? turn.error)}</div>` : "";
+  return `<article class="reader-turn">
+    ${prompts}
+    ${process || answer || error ? `<div class="reader-reply">
+      <div class="message-meta"><span class="codex-mark">Codex</span>${readerTimestamp(answer, turn.completedAt ?? turn.startedAt)}</div>
+      ${process}
+      ${answer ? `<div class="md final-answer">${renderMarkdown(answer.text)}</div>` : ""}
+      ${error}
+    </div>` : ""}
+  </article>`;
+}
+
+function renderReader() {
+  const id = state.inspectedThreadId;
+  if (id == null) return `<div class="reader-empty"><span class="reader-empty-icon" aria-hidden="true">▤</span><strong>${t("readerEmpty")}</strong><span>${t("readerHint")}</span></div>`;
+
+  const detail = state.inspectedDetail || {};
+  const listed = state.data?.threads?.find((thread) => thread.id === id);
+  const current = state.selectedThread || {};
+  const title = listed?.name || detail.thread?.name || current.name || listed?.preview || detail.thread?.preview || current.preview || id;
+  const cwd = listed?.cwd || detail.thread?.cwd || current.cwd;
+  const model = listed?.model || detail.thread?.model || current.model;
+  const status = detail.thread?.status;
+  const running = listed ? listed.liveStatus === "active" || Boolean(listed.activeTurnId)
+    : (status?.type ?? status) === "active";
+  const archived = listed?.archived ?? state.selectedArchived ?? detail.thread?.archived;
+  const button = (action, label, cls = "") => `<button class="btn sm ${cls}" data-thread-action="${action}" data-tid="${esc(id)}" ${state.busy || (action === "read" && detail.loading) ? "disabled" : ""}>${esc(label)}</button>`;
+  const stats = detail.stats || {};
+  const start = stats.firstStartedAt;
+  const end = stats.lastCompletedAt;
+  const startLabel = readerDate(start, true);
+  const endLabel = readerDate(end, new Date(readerTimeMs(start)).toDateString() !== new Date(readerTimeMs(end)).toDateString());
+  const duration = startLabel && endLabel ? readerDuration(readerTimeMs(end) - readerTimeMs(start)) : "";
+  const dates = startLabel && endLabel ? `${startLabel} → ${endLabel}${duration ? ` (${duration})` : ""}` : startLabel || endLabel;
+  const meta = [dates, stats.turnCount != null && t("questionCount").replace("{n}", stats.turnCount),
+    stats.toolCallCount != null && t("toolCount").replace("{n}", stats.toolCallCount), model].filter(Boolean);
+  const turns = detail.turns || [];
+  return `<div class="reader-scroll" id="reader-scroll" tabindex="0" aria-label="${t("readerLabel")}">
+    <header class="reader-header">
+      <button class="btn sm reader-back" id="reader-back">← ${t("backToList")}</button>
+      <h2 tabindex="-1">${esc(title)}</h2>
+      <div class="reader-actions">
+        ${cwd ? `<button class="btn sm project-chip" title="${esc(cwd)}" data-open-project="${esc(cwd)}" ${state.busy ? "disabled" : ""}>📁 ${esc(shortenPath(cwd))}</button>` : ""}
+        ${button("read", t("refreshDetail"))}
+        ${cwd ? button("openDesktop", t("openDesktop")) : ""}
+        ${button("compact", t("compact"))}
+        ${running ? button("interrupt", t("interrupt"), "danger") : ""}
+        ${button(archived ? "unarchive" : "archive", t(archived ? "unarchive" : "archive"))}
+      </div>
+      ${meta.length ? `<div class="reader-meta" title="${esc(meta.join(" · "))}">${esc(meta.join(" · "))}</div>` : ""}
+    </header>
+    <div class="reader-content">
+      ${detail.loading ? `<div class="reader-note" role="status">${t("loadingMore")}</div>` : ""}
+      ${detail.error ? `<div class="toast error" role="alert">${esc(detail.error)}</div>` : ""}
+      ${turns.length ? turns.map((turn, i) => renderReaderTurn(turn, i, i === turns.length - 1)).join("")
+        : !detail.loading && !detail.error ? `<div class="reader-note">${t("noTurns")}</div>` : ""}
+    </div>
+  </div>${turns.length ? `<button class="btn reader-latest" id="reader-latest">↓ ${t("latest")}</button>` : ""}`;
 }
 
 function renderTaskRow(th, { showPath = false } = {}) {
   const title = th.name || th.preview || th.id;
-  const isInspected = state.inspectedThreadId === th.id;
-  const isRunning = th.liveStatus === "active" || Boolean(th.activeTurnId);
-  const dotClass = isRunning ? "running" : th.isLoaded ? "loaded" : "";
-  const relTime = formatRelativeTime(th.updatedAt || th.createdAt);
-  const shortId = String(th.id || "").slice(0, 8);
-
-  return `
-    <div class="task-row">
-      <div class="task-main">
-        <div class="task-info" data-inspect="${esc(th.id)}">
-          <div class="task-title-line">
-            <span class="status-dot ${dotClass}" title="${esc(isRunning ? t("running") : th.isLoaded ? t("loaded") : "idle")}"></span>
-            <span class="task-title">${esc(title)}</span>
-            ${th.parentThreadId ? `<span class="badge">${esc(t("subagentBadge"))}</span>` : ""}
-          </div>
-          <div class="task-meta">
-            ${relTime ? `<span>${esc(relTime)}</span>` : ""}
-            ${th.model ? `<span>· ${esc(th.model)}</span>` : ""}
-            <span class="mono" title="${esc(th.id)}">· ${esc(shortId)}</span>
-            ${showPath && th.cwd ? `<span class="mono">· ${esc(shortenPath(th.cwd))}</span>` : ""}
-          </div>
-        </div>
-        <div class="task-actions">
-          <button class="btn sm" data-inspect="${esc(th.id)}">${esc(isInspected ? t("hide") : t("inspect"))}</button>
-          ${showPath && th.cwd ? `<button class="btn sm" data-thread-action="openDesktop" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("openDesktop"))}</button>` : ""}
-          <button class="btn sm" data-thread-action="compact" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("compact"))}</button>
-          ${isRunning ? `<button class="btn sm danger" data-thread-action="interrupt" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(t("interrupt"))}</button>` : ""}
-          <button class="btn sm" data-thread-action="${th.archived ? "unarchive" : "archive"}" data-tid="${esc(th.id)}" ${state.busy ? "disabled" : ""}>${esc(th.archived ? t("unarchive") : t("archive"))}</button>
-        </div>
-      </div>
-      ${renderInspectorDrawer(th.id)}
-    </div>`;
+  const selected = state.inspectedThreadId === th.id;
+  const running = th.liveStatus === "active" || Boolean(th.activeTurnId);
+  const dot = running ? "running" : th.isLoaded ? "loaded" : "";
+  const meta = [formatRelativeTime(th.updatedAt || th.createdAt), th.model, showPath && shortenPath(th.cwd)].filter(Boolean).join(" · ");
+  return `<button class="task-row${selected ? " selected" : ""}" data-inspect="${esc(th.id)}" aria-current="${selected}" title="${esc(title)}">
+    <span class="task-title-line">
+      <span class="status-dot ${dot}" title="${esc(running ? t("running") : th.isLoaded ? t("loaded") : t("idle"))}"></span>
+      <span class="task-title">${esc(title)}</span>
+      ${th.parentThreadId ? `<span class="badge">${t("subagentBadge")}</span>` : ""}
+    </span>
+    ${meta ? `<span class="task-meta">${esc(meta)}</span>` : ""}
+  </button>`;
 }
 
 function renderThreadsListContent() {
@@ -605,22 +834,22 @@ function renderThreadsListContent() {
       const isOpen = Boolean(q) || state.expandedProjects.has(g.key);
       return `
         <div class="project-group">
-          <div class="project-header" data-toggle-project="${esc(g.key)}">
-            <div class="project-left">
+          <div class="project-header">
+            <button class="project-left project-toggle" data-toggle-project="${esc(g.key)}" aria-expanded="${isOpen}">
               <span class="project-chevron">${isOpen ? "▾" : "▸"}</span>
               <span class="project-folder">${folderSvg}</span>
-              <div class="project-titles">
+              <span class="project-titles">
                 <span class="project-name">${esc(g.name)}</span>
                 ${g.displayPath ? `<span class="project-path mono" title="${esc(g.cwd)}">${esc(g.displayPath)}</span>` : ""}
-              </div>
-            </div>
+              </span>
+            </button>
             <div class="project-right">
               ${g.runningCount > 0 ? `<span class="pill warn"><span class="dot"></span>${g.runningCount}</span>` : ""}
               ${g.loadedCount > 0 ? `<span class="pill ok">${esc(t("loaded"))} ${g.loadedCount}</span>` : ""}
               <span class="badge">${g.threads.length}</span>
               ${
                 g.cwd
-                  ? `<button class="btn sm" data-open-project="${esc(g.cwd)}" ${state.busy ? "disabled" : ""}>${esc(t("openDesktop"))}</button>`
+                  ? `<button class="btn sm" data-open-project="${esc(g.cwd)}" title="${t("openDesktop")}" aria-label="${t("openDesktop")}" ${state.busy ? "disabled" : ""}>↗</button>`
                   : ""
               }
             </div>
@@ -652,7 +881,10 @@ function renderThreadsTab() {
       <button class="btn sm ${state.includeSubagents ? "primary" : ""}" id="toggle-subagents-btn" ${state.busy ? "disabled" : ""}>${esc(t("includeSubagents"))}</button>
     </div>`;
 
-  return `${toolbar}<div id="threads-list-region">${renderThreadsListContent()}</div>`;
+  return `<div class="threads-layout${state.inspectedThreadId != null ? " has-selection" : ""}">
+    <aside class="threads-master">${toolbar}<div id="threads-list-region">${renderThreadsListContent()}</div></aside>
+    <section class="threads-reader" id="threads-reader" data-thread="${esc(state.inspectedThreadId)}">${renderReader()}</section>
+  </div>`;
 }
 
 function renderThreadsRegion() {
@@ -829,8 +1061,11 @@ function render() {
     bodyHtml = renderSettingsTab();
   }
 
+  const listScroll = root.querySelector("#threads-list-region")?.scrollTop ?? 0;
+  const readerScroll = root.querySelector("#reader-scroll")?.scrollTop ?? 0;
+  const sameReader = root.querySelector("#threads-reader")?.dataset.thread === state.inspectedThreadId;
   root.innerHTML = `
-    <div class="shell">
+    <div class="shell${state.tab === "threads" ? " shell-threads" : ""}">
       <div class="topbar">
         <div class="brand">
           <div class="brand-icon">${BRAND_LOGO_SVG}</div>
@@ -868,12 +1103,15 @@ function render() {
     </div>`;
 
   bindEvents(root);
+  const list = root.querySelector("#threads-list-region");
+  if (list) list.scrollTop = listScroll;
+  const reader = root.querySelector("#reader-scroll");
+  if (reader && sameReader) reader.scrollTop = readerScroll;
 }
 
 function bindThreadsRegionEvents(container) {
   container.querySelectorAll("[data-toggle-project]").forEach((hdr) => {
-    hdr.addEventListener("click", (e) => {
-      if (e.target.closest("button")) return;
+    hdr.addEventListener("click", () => {
       const key = hdr.getAttribute("data-toggle-project");
       if (state.expandedProjects.has(key)) {
         state.expandedProjects.delete(key);
@@ -881,9 +1119,19 @@ function bindThreadsRegionEvents(container) {
         state.expandedProjects.add(key);
       }
       renderThreadsRegion();
+      Array.from(container.querySelectorAll("[data-toggle-project]"))
+        .find((button) => button.dataset.toggleProject === key)?.focus({ preventScroll: true });
     });
   });
 
+  bindProjectOpenEvents(container);
+  container.querySelectorAll("[data-inspect]").forEach((el) => {
+    el.addEventListener("click", () => inspectThread(el.dataset.inspect));
+  });
+  container.querySelector("#load-more-btn")?.addEventListener("click", () => loadMore());
+}
+
+function bindProjectOpenEvents(container) {
   container.querySelectorAll("[data-open-project]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -891,20 +1139,30 @@ function bindThreadsRegionEvents(container) {
     });
   });
 
-  container.querySelectorAll("[data-inspect]").forEach((el) => {
-    el.addEventListener("click", () => inspectThread(el.getAttribute("data-inspect")));
-  });
+}
 
+function bindReaderEvents(container) {
+  bindProjectOpenEvents(container);
   container.querySelectorAll("[data-thread-action]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      runThreadAction(
-        btn.getAttribute("data-thread-action"),
-        btn.getAttribute("data-tid")
-      );
+      const { threadAction, tid } = btn.dataset;
+      if (threadAction === "read") inspectThread(tid, { refresh: true });
+      else runThreadAction(threadAction, tid);
     });
   });
-
-  container.querySelector("#load-more-btn")?.addEventListener("click", () => loadMore());
+  container.querySelector("#reader-back")?.addEventListener("click", closeReader);
+  container.querySelector("#reader-latest")?.addEventListener("click", () => {
+    const scroll = container.querySelector("#reader-scroll");
+    scroll?.scrollTo({
+      top: scroll.scrollHeight,
+      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+    });
+  });
+  container.querySelectorAll("[data-reader-fold]").forEach((el) => {
+    const key = el.dataset.readerFold;
+    if (state.readerFolds.has(key)) el.open = state.readerFolds.get(key);
+    el.querySelector("summary")?.addEventListener("click", () => state.readerFolds.set(key, !el.open));
+  });
 }
 
 function bindEvents(root) {
@@ -953,6 +1211,7 @@ function bindEvents(root) {
     btn.addEventListener("click", () => {
       const next = btn.getAttribute("data-filter-archived") === "true";
       if (next !== state.archived) {
+        closeReader();
         state.archived = next;
         state._expandInitialized = false;
         state.expandedProjects.clear();
@@ -970,6 +1229,9 @@ function bindEvents(root) {
   if (threadsRegion) {
     bindThreadsRegionEvents(threadsRegion);
   }
+
+  const reader = root.querySelector("#threads-reader");
+  if (reader) bindReaderEvents(reader);
 
   const approvalEpoch = (el) => (el.dataset.epoch === "" ? undefined : Number(el.dataset.epoch));
   root.querySelectorAll("[data-decision]").forEach((btn) => {

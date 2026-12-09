@@ -936,7 +936,7 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         const readRes = await executeTool(client, "codex_read_thread", {
           threadId: args.threadId,
           mode: "summary",
-          lastTurns: 8,
+          lastTurns: 20,
         });
         return { data: readRes.data, structuredContent: readRes.data };
       }
@@ -1059,11 +1059,34 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         thread: compactThread(thread),
         totalTurns: Array.isArray(thread.turns) ? thread.turns.length : 0,
       };
+      if (mode === "summary") {
+        const stats = {
+          turnCount: out.totalTurns, toolCallCount: 0, commandCount: 0, fileChangeCount: 0,
+          firstStartedAt: null, lastCompletedAt: null,
+        };
+        for (const turn of Array.isArray(thread.turns) ? thread.turns : []) {
+          stats.firstStartedAt ??= turn.startedAt ?? null;
+          if (turn.completedAt != null) stats.lastCompletedAt = turn.completedAt;
+          for (const item of Array.isArray(turn.items) ? turn.items : []) {
+            switch (item?.type) {
+              case "commandExecution": stats.commandCount++; stats.toolCallCount++; break;
+              case "fileChange": stats.fileChangeCount++; stats.toolCallCount++; break;
+              case "mcpToolCall":
+              case "dynamicToolCall":
+              case "collabAgentToolCall":
+              case "webSearch": stats.toolCallCount++; break;
+            }
+          }
+        }
+        out.stats = stats;
+      }
       if (includeTurns && Array.isArray(thread.turns)) {
         out.turns = thread.turns.slice(-lastTurns).map((turn) => ({
           id: turn.id,
           status: turn.status,
           error: turn.error || null,
+          startedAt: turn.startedAt ?? null,
+          completedAt: turn.completedAt ?? null,
           durationMs: turn.durationMs ?? null,
           items: Array.isArray(turn.items)
             ? turn.items.map(summarizeItem).filter(Boolean)

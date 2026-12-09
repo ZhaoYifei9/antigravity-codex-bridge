@@ -9,12 +9,20 @@ import { Duplex, PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
-import { CodexAppServerClient } from "../src/codex-client.mjs";
+import { CodexAppServerClient, summarizeItem } from "../src/codex-client.mjs";
 import { createMcpServer } from "../src/server.mjs";
 import { APP_UI_URI, executeTool } from "../src/tools.mjs";
 import { connectProxyTransport, StreamWebSocket } from "../src/transport.mjs";
 import { validateLocalImages } from "../src/validators.mjs";
+import { renderMarkdown } from "../ui/src/markdown.js";
 import { MockCodexAppServer } from "./mock-app-server.mjs";
+
+function loadUiSource() {
+  return fs.readFileSync(new URL("../ui/src/main.js", import.meta.url), "utf8")
+    .replace(/^import [\s\S]+? from "@modelcontextprotocol\/ext-apps";/, "")
+    .replace(/^import \{ renderMarkdown \} from "\.\/markdown\.js";$/m, "")
+    .replace(/boot\(\);\s*$/, "");
+}
 
 const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "cb-test-"));
 const sockPath = path.join(tmpBase, "mock.sock");
@@ -584,10 +592,8 @@ it("rejects a missing proxy executable during handshake without an unhandled err
 });
 
 it("renders only the controls appropriate for each approval request", () => {
-  const ui = fs.readFileSync(new URL("../ui/src/main.js", import.meta.url), "utf8")
-    .replace(/^import [\s\S]+? from "@modelcontextprotocol\/ext-apps";/, "")
-    .replace(/boot\(\);\s*$/, "");
-  const sandbox = { navigator: { language: "en" }, App: class {} };
+  const ui = loadUiSource();
+  const sandbox = { navigator: { language: "en" }, App: class {}, renderMarkdown };
   const { cmd, input, unknown } = vm.runInNewContext(ui + `
     state.data = { pendingApprovals: [{
       id: 1, epoch: 4, method: "item/fileChange/requestApproval", params: {}
@@ -685,10 +691,8 @@ it("archives turn telemetry to JSONL on disk and returns compact snapshots by de
 });
 
 it("groups threads into a two-level Project -> Task hierarchy and updates only the list region during search", () => {
-  const ui = fs.readFileSync(new URL("../ui/src/main.js", import.meta.url), "utf8")
-    .replace(/^import [\s\S]+? from "@modelcontextprotocol\/ext-apps";/, "")
-    .replace(/boot\(\);\s*$/, "");
-  const sandbox = { navigator: { language: "zh-CN" }, App: class {} };
+  const ui = loadUiSource();
+  const sandbox = { navigator: { language: "zh-CN" }, App: class {}, renderMarkdown };
   const { groups, html } = vm.runInNewContext(ui + `
     state.data = {
       threads: [
@@ -713,4 +717,162 @@ it("groups threads into a two-level Project -> Task hierarchy and updates only t
   assert.match(html, /id="load-more-btn"/);
   assert.match(ui, /compositionstart/);
   assert.match(ui, /compositionend/);
+});
+
+it("returns session-wide reader stats and lightweight item metadata with a twenty-turn UI window", async () => {
+  const thread = {
+    id: "reader",
+    turns: [{
+      id: "first", startedAt: 100, completedAt: 102, durationMs: 2000,
+      items: [
+        { type: "commandExecution", command: "cat app.js", commandActions: [{ type: "search" }],
+          aggregatedOutput: "one\r\ntwo\n\n", startedAtMs: 100000, completedAtMs: 100152 },
+        { type: "fileChange", changes: [{ path: "app.js" }] },
+        { type: "collabAgentToolCall", tool: "spawnAgent", status: "completed", agentName: "reviewer", prompt: "Review changes" },
+        { type: "webSearch", query: "Markdown" },
+        { type: "mcpToolCall", server: "mock", tool: "lookup" },
+      ],
+    }, ...Array.from({ length: 20 }, (_, i) => ({ id: `next-${i}` })),
+    { id: "last", startedAt: 105, completedAt: 110, durationMs: 5000, items: [
+      { type: "commandExecution", command: "rg title" },
+      { type: "commandExecution", command: "head app.js" },
+    ] }],
+  };
+  const client = { request: async () => ({ thread }) };
+  const summary = await executeTool(client, "codex_read_thread", { threadId: thread.id, lastTurns: 30 });
+  assert.deepEqual(summary.data.stats, {
+    turnCount: 22, toolCallCount: 7, commandCount: 3, fileChangeCount: 1,
+    firstStartedAt: 100, lastCompletedAt: 110,
+  });
+  const first = summary.data.turns[0];
+  assert.deepEqual([first.startedAt, first.completedAt, first.durationMs], [100, 102, 2000]);
+  const [command, , collab, web] = first.items;
+  assert.deepEqual([command.actionKind, command.outputLines, command.startedAtMs, command.completedAtMs], ["search", 3, 100000, 100152]);
+  assert.deepEqual([collab.tool, collab.status, collab.agentName, collab.prompt], ["spawnAgent", "completed", "reviewer", "Review changes"]);
+  assert.equal(web.query, "Markdown");
+  assert.equal(summarizeItem({ type: "commandExecution", command: "npm test" }).actionKind, "command");
+  const uiRead = await executeTool(client, "codex_ui_thread_action", { action: "read", threadId: thread.id });
+  assert.deepEqual(uiRead.structuredContent.stats, summary.data.stats);
+  assert.equal(uiRead.data.turns.length, 20);
+  assert.equal(uiRead.data.turns[0].startedAt, null);
+  assert.deepEqual(uiRead.data.turns.at(-1).items.map((item) => [item.actionKind, item.outputLines]), [["search", 0], ["read", 0]]);
+  const empty = await executeTool({ request: async () => ({ thread: {} }) }, "codex_read_thread", { threadId: "empty" });
+  assert.deepEqual(empty.data.stats, {
+    turnCount: 0, toolCallCount: 0, commandCount: 0, fileChangeCount: 0,
+    firstStartedAt: null, lastCompletedAt: null,
+  });
+});
+
+it("renders escaped Markdown blocks and inlines and only accepts HTTP(S) links", () => {
+  const html = renderMarkdown([
+    "# Heading", "#### Detail", "", "- first", "  * nested", "- second", "", "1. one", "2. two", "",
+    "> quote", "> next", "", "**bold** and *italic*", "new line with `**code**`", "", "```js",
+    "**literal** <script>alert(1)</script>", "```", "", "<script>alert(1)</script>",
+    "[blocked](javascript:alert%281%29) [encoded](java&#115;cript:alert%281%29) [relative](//bad.test)",
+    '[safe](https://example.com/?a=1&b="x")',
+  ].join("\n"));
+  assert.match(html, /<h1>Heading<\/h1>\s*<h4>Detail<\/h4>/);
+  assert.match(html, /<ul><li>first<ul><li>nested<\/li><\/ul><\/li><li>second<\/li><\/ul>/);
+  assert.match(html, /<ol><li>one<\/li><li>two<\/li><\/ol>/);
+  assert.match(html, /<blockquote>quote<br>next<\/blockquote>/);
+  assert.match(html, /<strong>bold<\/strong> and <em>italic<\/em><br>new line with <code>\*\*code\*\*<\/code>/);
+  assert.match(html, /<pre class="md-code"><code>\*\*literal\*\* &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/code><\/pre>/);
+  assert.doesNotMatch(html, /<script|href="(?:javascript:|java&|\/\/)/i);
+  assert.equal((html.match(/<a /g) || []).length, 1);
+  assert.match(html, /href="https:\/\/example.com\/\?a=1&amp;b=&quot;x&quot;" target="_blank" rel="noopener noreferrer"/);
+  assert.equal(renderMarkdown(""), "");
+});
+
+it("renders reader turns with separated Markdown replies, expandable steps and long prompts", () => {
+  const html = vm.runInNewContext(loadUiSource() + `
+    state.data = { threads: [{ id: "reader", cwd: "/Users/me/dev/alpha", name: "Thread" }] };
+    state.inspectedThreadId = "reader";
+    state.inspectedDetail = { turns: [
+      { id: "one", status: "completed", durationMs: 12000, items: [
+        { type: "userMessage", text: "Prompt\\n".repeat(11) },
+        { type: "reasoning", summary: ["Reason"] },
+        { type: "commandExecution", command: "rg title", outputPreview: "<result>", outputLines: 12, durationMs: 152, actionKind: "search" },
+        { type: "fileChange", changes: [{ path: "app.js" }] },
+        { type: "agentMessage", phase: "commentary", text: "Working" },
+        { type: "agentMessage", phase: "final_answer", text: "**Final**\\nsecond line" },
+      ] },
+      { id: "two", status: "completed", items: [
+        { type: "webSearch", query: "Docs" },
+        { type: "agentMessage", text: "# Legacy final" },
+      ] },
+    ] };
+    renderThreadsTab();
+  `, { navigator: { language: "zh-CN" }, App: class {}, renderMarkdown });
+  assert.match(html, /id="threads-list-region"[\s\S]*<\/aside>\s*<section[^>]*id="threads-reader"/);
+  assert.doesNotMatch(html.slice(0, html.indexOf("</aside>")), /final-answer|execution-steps/);
+  assert.match(html, /class="prompt-toggle"[^>]*>.*展开完整内容/);
+  assert.match(html, /data-reader-fold="one:execution">/);
+  assert.match(html, /执行过程 · 4 步 · 1 个命令 · ⏱ 12s/);
+  assert.match(html, /class="execution-steps">[\s\S]*推理[\s\S]*rg title[\s\S]*152ms · 12 行[\s\S]*&lt;result&gt;[\s\S]*app\.js[\s\S]*Working[\s\S]*<\/details>\s*<div class="md final-answer"><p><strong>Final<\/strong><br>second line/);
+  assert.match(html, /data-reader-fold="two:execution" open/);
+  assert.match(html, /class="md final-answer"><h1>Legacy final<\/h1>/);
+});
+
+it("ignores stale details when switching conversations or closing the reader", async () => {
+  const pending = new Map();
+  const result = vm.runInNewContext(loadUiSource() + `
+    renderReaderRegion = () => {};
+    (async () => {
+      const first = inspectThread("first");
+      const second = inspectThread("second");
+      pending.get("second")({ structuredContent: { thread: { id: "second" } } });
+      await second;
+      pending.get("first")({ structuredContent: { thread: { id: "first" } } });
+      await first;
+      const current = state.inspectedDetail.thread.id;
+      const third = inspectThread("third");
+      closeReader();
+      pending.get("third")({ structuredContent: { thread: { id: "third" } } });
+      await third;
+      return [current, state.inspectedThreadId, state.inspectedDetail].join("|");
+    })();
+  `, {
+    navigator: { language: "en" }, renderMarkdown, pending,
+    App: class {
+      callServerTool({ arguments: { threadId } }) {
+        return new Promise((resolve) => pending.set(threadId, resolve));
+      }
+    },
+    document: { querySelectorAll: () => [], querySelector: () => null, getElementById: () => null },
+  });
+  assert.equal(await result, "second||");
+});
+
+it("waits for Chinese IME composition and updates only the list region", () => {
+  const events = new Map();
+  let listUpdates = 0;
+  const input = { addEventListener: (type, callback) => events.set(type, callback) };
+  const region = {
+    querySelectorAll: () => [], querySelector: () => null,
+    set innerHTML(html) {
+      listUpdates++;
+      assert.match(html, /中文任务/);
+      assert.doesNotMatch(html, /Other task/);
+    },
+  };
+  const root = {
+    querySelector: (selector) => ({ "#search-input": input, "#threads-list-region": region })[selector],
+    querySelectorAll: () => [],
+  };
+  vm.runInNewContext(loadUiSource() + `
+    state.viewMode = "flat";
+    state.data = { threads: [{ id: "ch", name: "中文任务" }, { id: "en", name: "Other task" }] };
+    bindEvents(root);
+  `, {
+    navigator: { language: "zh-CN" }, App: class {}, renderMarkdown, root,
+    document: { getElementById: (id) => {
+      assert.equal(id, "threads-list-region");
+      return region;
+    } },
+  });
+  events.get("compositionstart")();
+  events.get("input")({ target: { value: "zhong" }, isComposing: true });
+  assert.equal(listUpdates, 0);
+  events.get("compositionend")({ target: { value: "中文" } });
+  assert.equal(listUpdates, 1);
 });
