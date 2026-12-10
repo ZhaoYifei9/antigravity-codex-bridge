@@ -622,7 +622,7 @@ async function buildUiOverview(
     };
   }
 
-  const threadListParams = { limit, archived };
+  const threadListParams = { limit, archived, sortKey: "updated_at" };
   if (allProviders !== false) threadListParams.modelProviders = [];
   if (includeSubagents) threadListParams.sourceKinds = ALL_THREAD_SOURCE_KINDS;
   if (cursor) threadListParams.cursor = cursor;
@@ -1150,7 +1150,7 @@ export async function executeTool(client, name, args = {}, ctx = {}) {
         if (args.cursor != null) params.cursor = args.cursor;
         return { data: await client.request("thread/loaded/list", params) };
       }
-      const params = { limit: args.limit ?? 20 };
+      const params = { limit: args.limit ?? 20, sortKey: "updated_at" };
       if (args.allProviders !== false) params.modelProviders = [];
       if (args.includeSubagents) params.sourceKinds = ALL_THREAD_SOURCE_KINDS;
       if (args.cwd) params.cwd = args.cwd;

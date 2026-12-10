@@ -52,18 +52,17 @@ html, body {
 }
 
 .shell {
-  max-width: 960px;
   margin: 0 auto;
   padding: 16px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
 }
 
-#tab-content[data-tab="threads"] { display: contents; }
+[hidden] { display: none !important; }
 
 .topbar {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -98,10 +97,17 @@ html, body {
   color: var(--fg-2);
 }
 
-.topbar-actions {
+.brand-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+
+.topbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
 }
 
 .pill {
@@ -146,39 +152,6 @@ html, body {
   height: 7px;
   border-radius: 50%;
   background: currentColor;
-}
-
-.tabs {
-  display: flex;
-  gap: 6px;
-  border-bottom: 1px solid var(--border);
-  padding-bottom: 8px;
-}
-
-.tab-btn {
-  appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--fg-2);
-  padding: 6px 12px;
-  border-radius: 8px;
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-
-.tab-btn:hover {
-  background: var(--bg-2);
-  color: var(--fg);
-}
-
-.tab-btn.active {
-  background: var(--accent-bg);
-  color: var(--accent);
 }
 
 .badge {
@@ -243,6 +216,36 @@ html, body {
   font-size: 11.5px;
 }
 
+.drawer-toggle, .alert-toggle, .quota-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.drawer-toggle.active {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+.alert-toggle[aria-expanded="true"] {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.toggle-caret { color: var(--fg-2); }
+
+.quota-summary {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--fg-2);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-dot { width: 5px; height: 5px; }
+
 .toolbar {
   display: flex;
   align-items: center;
@@ -263,10 +266,6 @@ html, body {
 
 .input:focus {
   border-color: var(--accent);
-}
-
-.custom-select {
-  position: relative;
 }
 
 .select-trigger {
@@ -300,10 +299,8 @@ html, body {
 }
 
 .select-menu {
-  position: absolute;
-  z-index: 2;
-  top: calc(100% + 4px);
-  inset-inline: 0;
+  position: fixed;
+  z-index: 5;
   max-height: min(280px, 50vh);
   overflow: auto;
   padding: 4px;
@@ -692,6 +689,44 @@ html, body {
   gap: 10px;
 }
 
+.home-drawers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  max-height: 60vh;
+}
+
+.home-drawer {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-2);
+}
+
+.approvals-drawer { max-height: 36vh; }
+.approvals-drawer .form-grid > .card-actions { align-self: end; }
+.settings-drawer { max-height: 46vh; }
+
+.settings-drawer-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  align-items: start;
+  gap: 8px;
+}
+
+.settings-drawer-grid > .card { min-width: 0; }
+
+#workspace-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
 .threads-layout {
   display: grid;
   grid-template-columns: clamp(330px, 29vw, 360px) minmax(0, 1fr);
@@ -863,11 +898,12 @@ html, body {
   overflow: auto;
 }
 .md .md-code code { background: transparent; padding: 0; }
-.threads-layout :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.shell-threads :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 @media (width < 780px) {
   .shell-threads { padding: 9px; gap: 7px; }
-  .shell-threads .tabs { flex-wrap: wrap; }
+  .topbar { gap: 7px; }
+  .home-drawers { max-height: 42vh; }
   .threads-layout { grid-template-columns: minmax(0, 1fr); }
   .threads-master { border-inline-end: 0; }
   .threads-layout:not(.has-selection) .threads-reader,
@@ -877,5 +913,5 @@ html, body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .threads-layout * { transition: none; }
+  .shell-threads * { transition: none; }
 }

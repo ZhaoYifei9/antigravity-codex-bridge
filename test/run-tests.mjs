@@ -680,8 +680,8 @@ it("renders and updates the default model and reasoning effort with DOM buttons"
     setAttribute(name, value) { this[name] = value; },
     focus() { this.focused = true; },
   });
-  const trigger = element();
-  const menu = { hidden: true };
+  const trigger = { ...element(), getBoundingClientRect: () => ({ left: 24, width: 300, top: 250, bottom: 280 }) };
+  const menu = { hidden: true, style: {}, scrollHeight: 250 };
   const model = element({ modelOption: "quick" });
   const custom = element({ modelOption: "__custom__" });
   const customInput = element();
@@ -700,11 +700,12 @@ it("renders and updates the default model and reasoning effort with DOM buttons"
   };
   const events = new Map();
   const document = {
+    documentElement: { clientHeight: 460 },
     getElementById: (id) => ({ app: root, "model-select": component })[id],
     addEventListener: (type, callback) => events.set(type, callback),
   };
   const ui = vm.runInNewContext(loadUiSource() + `
-    state.tab = "settings";
+    state.settingsOpen = true;
     state.data = { models: [
       { id: "deep-id", model: "deep", displayName: "Deep", isDefault: true,
         supportedReasoningEfforts: ["low", "high"] },
@@ -716,9 +717,11 @@ it("renders and updates the default model and reasoning effort with DOM buttons"
     bindSettingsEvents(root);
     bindModelMenuDismissal();
     ({ state, renderSettingsTab });
-  `, { navigator: { language: "en" }, App: class {}, root, document });
+  `, { navigator: { language: "en" }, App: class {}, root, document,
+    window: { addEventListener: (type, callback) => events.set(type, callback) } });
   const html = ui.renderSettingsTab();
   assert.doesNotMatch(html, /<select\b|<datalist\b/i);
+  assert.match(html, /class="settings-drawer-grid"/);
   assert.match(html, /class="custom-select"/);
   assert.match(html, /class="select-menu"[^>]* hidden/);
   assert.match(html, /id="model-select-value">Deep</);
@@ -731,6 +734,11 @@ it("renders and updates the default model and reasoning effort with DOM buttons"
   trigger.click();
   assert.equal(menu.hidden, false);
   assert.equal(trigger["aria-expanded"], "true");
+  assert.deepEqual(menu.style, { left: "24px", width: "300px", top: "auto", bottom: "214px", maxHeight: "230px" });
+  document.documentElement.clientHeight = 800;
+  events.get("resize")();
+  assert.equal(menu.style.top, "284px");
+  assert.equal(menu.style.bottom, "auto");
   events.get("click")({ target: trigger });
   assert.equal(menu.hidden, false);
   events.get("click")({ target: {} });
@@ -915,7 +923,7 @@ it("returns session-wide reader stats and lightweight item metadata with a twent
   });
 });
 
-it("deduplicates thread/list rollout records in the list and overview tools", async () => {
+it("requests updated order and deduplicates thread/list rollouts in the list and overview tools", async () => {
   const list = {
     nextCursor: "next-page",
     data: [
@@ -931,12 +939,16 @@ it("deduplicates thread/list rollout records in the list and overview tools", as
       { id: "loaded", name: "Fresh loaded rollout", updatedAt: 50, isLoaded: true },
     ],
   };
+  const sortKeys = [];
   const client = {
     ensureConnected: async () => {},
     getDaemonVersion: async () => null,
     getPendingApprovals: () => [],
-    request: async (method) => {
-      if (method === "thread/list") return list;
+    request: async (method, params) => {
+      if (method === "thread/list") {
+        sortKeys.push(params.sortKey);
+        return list;
+      }
       if (method === "thread/loaded/list") return { data: ["tied"] };
       return {};
     },
@@ -957,6 +969,30 @@ it("deduplicates thread/list rollout records in the list and overview tools", as
     assert.equal(overview.threads[1].isLoaded, true);
     assert.equal(overview.nextCursor, list.nextCursor);
   }
+  assert.deepEqual(sortKeys, ["updated_at", "updated_at", "updated_at"]);
+});
+
+it("renders Timeline newest first without mutating the thread list", () => {
+  const threads = [
+    { id: "newer-created", cwd: "/project", createdAt: 40, updatedAt: 41 },
+    { id: "explicit-zero", cwd: "/other", createdAt: 60, updatedAt: 0 },
+    { id: "created-fallback", cwd: "/project", createdAt: 45, updatedAt: null },
+    { id: "recently-updated", cwd: "/project", createdAt: 1, updatedAt: "50" },
+  ];
+  const originalIds = threads.map((thread) => thread.id);
+  const { flat, grouped } = vm.runInNewContext(loadUiSource() + `
+    state.data = { threads };
+    state.viewMode = "flat";
+    const flat = renderThreadsListContent();
+    state.viewMode = "grouped";
+    initDefaultExpanded(threads);
+    ({ flat, grouped: renderThreadsListContent() });
+  `, { navigator: { language: "en" }, App: class {}, renderMarkdown, threads });
+  const rowIds = (html) => [...html.matchAll(/data-inspect="([^"]+)"/g)].map((match) => match[1]);
+  const expected = ["recently-updated", "created-fallback", "newer-created", "explicit-zero"];
+  assert.deepEqual(rowIds(flat), expected);
+  assert.deepEqual(rowIds(grouped), expected);
+  assert.deepEqual(threads.map((thread) => thread.id), originalIds);
 });
 
 it("deduplicates overview replacements and appended pages without overwriting newer rollouts", () => {
@@ -1107,17 +1143,31 @@ it("waits for Chinese IME composition and updates only the list region", () => {
   assert.equal(listUpdates, 1);
 });
 
-it("silently refreshes cached UI on entry, focus and visibility without resetting search or reader scroll", async () => {
+it("honors initialTab once as a drawer hint without changing the workspace", () => {
+  const run = (initialTab) => vm.runInNewContext(loadUiSource() + `
+    render = renderSilentOverview = schedulePoll = () => {};
+    applyOverview({ initialTab, config: { model: "model-id" } }, { silent: true });
+    const first = [state.settingsOpen, state.approvalsOpen, state.formCustomModel];
+    applyOverview({ initialTab: initialTab === "settings" ? "approvals" : "settings" });
+    [first, [state.settingsOpen, state.approvalsOpen]];
+  `, { navigator: { language: "en" }, App: class {}, renderMarkdown, initialTab });
+  assert.deepEqual(JSON.parse(JSON.stringify(run("settings"))), [[true, false, "model-id"], [true, false]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(run("approvals"))), [[false, true, "model-id"], [false, true]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(run(undefined))), [[false, false, "model-id"], [false, false]]);
+});
+
+it("silently refreshes the unified workspace without resetting search, reader or drawers", async () => {
   const events = new Map();
   const inputEvents = new Map();
   const timers = new Map();
   const calls = [];
   let now = 10000;
   let timerId = 0;
-  let fullRenders = 0;
+  const fullRenders = [];
   let readerHeight = 500;
   const thread = { id: "thread", name: "中文任务", updatedAt: 1, status: { type: "idle" } };
-  let overview = { connected: true, threads: [thread], pendingApprovals: [] };
+  let overview = { connected: true, threads: [thread], pendingApprovals: [], nextCursor: "page-2",
+    rateLimits: { rateLimits: { primary: { usedPercent: 25 } } } };
   let unblock;
   const search = { value: "", addEventListener: (type, cb) => inputEvents.set(type, cb) };
   const list = {
@@ -1133,20 +1183,61 @@ it("silently refreshes cached UI on entry, focus and visibility without resettin
     closest: () => ({ classList: { toggle() {} } }),
     set innerHTML(_html) { scroll = { scrollTop: 0, scrollHeight: readerHeight, clientHeight: 100 }; },
   };
+  const toggle = () => ({
+    caret: {},
+    classList: { toggle() {} },
+    querySelector(selector) { return selector === ".toggle-caret" ? this.caret : null; },
+    addEventListener(type, cb) { this[type] = cb; },
+    setAttribute(name, value) { this[name] = value; },
+  });
+  const settingsToggle = toggle();
+  const approvalsToggle = toggle();
+  const modelTrigger = {
+    getBoundingClientRect: () => ({ left: 10, width: 230, top: 100, bottom: 128 }),
+    addEventListener(type, cb) { this[type] = cb; },
+    setAttribute(name, value) { this[name] = value; },
+  };
+  const settingsMenu = { hidden: true, scrollHeight: 300, style: {} };
+  const modelSelect = {
+    querySelector: (selector) => ({ ".select-menu": settingsMenu, ".select-trigger": modelTrigger })[selector],
+    querySelectorAll: () => [],
+  };
+  const settingsDrawer = {
+    querySelector: (selector) => selector === "#model-select" ? modelSelect : null,
+    querySelectorAll: () => [],
+    set innerHTML(html) {
+      this.html = html;
+      settingsMenu.hidden = true;
+    },
+  };
+  const field = (epoch) => ({ name: "answer", value: "", form: { dataset: { epoch, requestId: "1" } } });
+  let input;
+  let approvalRenders = 0;
+  const approvalsDrawer = {
+    contains: (element) => input != null && element === input,
+    querySelectorAll: (selector) => selector === "[data-answer-form] input" && input ? [input] : [],
+    replaceChildren() { input = undefined; },
+    set innerHTML(html) {
+      approvalRenders++;
+      assert.match(html, /Continue\?/);
+      input = field(String(overview.pendingApprovals[0].epoch));
+    },
+  };
   const root = {
-    set innerHTML(_html) { fullRenders++; },
+    set innerHTML(html) { fullRenders.push(html); },
     querySelectorAll: () => [],
     querySelector: (selector) => nodes[selector.slice(1)] ?? null,
   };
   const nodes = {
-    app: root, "tab-content": { dataset: { tab: "threads" } },
+    app: root, "home-drawers": {}, "settings-drawer": settingsDrawer, "approvals-drawer": approvalsDrawer,
+    "toggle-settings-btn": settingsToggle, "toggle-approvals-btn": approvalsToggle,
     "search-input": search, "threads-list-region": list, "threads-reader": reader,
     "bridge-subtitle": {}, "connection-status": {}, "connection-text": {},
-    "thread-count": {}, "approval-count": { classList: { toggle() {} } }, "overview-error": {},
-    "quota-region": {},
+    "thread-count": {}, "approval-count": {}, "overview-error": {},
+    "quota-summary": {}, "quota-region": {}, "model-select": modelSelect,
   };
   const document = {
-    hidden: false, visibilityState: "visible", activeElement: search,
+    hidden: false, visibilityState: "visible", activeElement: search, documentElement: { clientHeight: 600 },
     addEventListener: (type, cb) => events.set(type, cb),
     getElementById: (id) => id === "reader-scroll" ? scroll : nodes[id] ?? null,
   };
@@ -1174,7 +1265,23 @@ it("silently refreshes cached UI on entry, focus and visibility without resettin
   await ui.boot();
   assert.equal(calls.length, 1, "boot fetches even after receiving cached host data");
   assert.deepEqual([...timers.values()].map((timer) => timer.delay), [15000]);
-  const rendersAtBoot = fullRenders;
+  const rendersAtBoot = fullRenders.length;
+  assert.match(fullRenders[0], /id="workspace-content"><div class="empty">Connecting/);
+  const html = fullRenders.at(-1);
+  assert.doesNotMatch(html, /\b(?:tabs|tab-btn)\b|data-tab=/);
+  assert.match(html, /class="shell shell-threads"/);
+  assert.match(html, /id="workspace-content"><div class="threads-layout"/);
+  assert.match(html, /id="thread-count"[^>]*>1\+</);
+  assert.match(html, /id="toggle-settings-btn"[^>]*\saria-expanded="false"/);
+  assert.match(html, /id="quota-summary"[^>]*>.*75%/);
+  assert.match(html, /id="settings-drawer"[^>]* hidden>/);
+  assert.match(html, /id="toggle-approvals-btn"[^>]*\saria-expanded="false" hidden>/);
+  assert.match(html, /id="approvals-drawer"[^>]* hidden>/);
+  assert.equal(settingsDrawer.hidden, true);
+  assert.equal(approvalsDrawer.hidden, true);
+  assert.equal(approvalsToggle.hidden, true);
+  assert.equal(nodes["home-drawers"].hidden, true);
+  assert.equal(nodes["quota-summary"].hidden, false);
   ui.setReader();
   search.value = "拼";
   inputEvents.get("compositionstart")();
@@ -1208,7 +1315,7 @@ it("silently refreshes cached UI on entry, focus and visibility without resettin
   assert.equal(calls[2][1].threadId, thread.id);
   assert.equal(scroll.scrollTop, 550, "reader near the bottom stays at the bottom");
   assert.equal(list.scrollTop, 110);
-  assert.equal(fullRenders, rendersAtBoot, "silent refresh never replaces the search node");
+  assert.equal(fullRenders.length, rendersAtBoot, "silent refresh never replaces the search node");
   assert.equal(document.activeElement, search);
   assert.equal(search.value, "拼");
   assert.equal(ui.state.search, "", "refresh did not prematurely commit IME input");
@@ -1235,56 +1342,86 @@ it("silently refreshes cached UI on entry, focus and visibility without resettin
   await ui.refresh({ silent: true, forceReader: true });
   assert.equal(calls.length, 12, "forceReader refetches unchanged details");
 
-  ui.state.tab = nodes["tab-content"].dataset.tab = "settings";
+  settingsToggle.click();
+  assert.equal(settingsDrawer.hidden, false);
+  assert.equal(settingsToggle["aria-expanded"], "true");
+  assert.equal(settingsToggle.caret.textContent, "▴");
+  assert.match(settingsDrawer.html, /id="model-select"/);
+  settingsToggle.click();
+  assert.equal(settingsDrawer.hidden, true);
+  assert.equal(settingsToggle["aria-expanded"], "false");
+  settingsToggle.click();
+  modelTrigger.click();
+  assert.equal(settingsMenu.hidden, false);
   ui.state.formModel = "__custom__";
   ui.state.formCustomModel = "unsaved-model";
   ui.state.formEffort = "high";
-  const settingsMenu = { hidden: false };
-  nodes["model-select"] = { querySelector: () => settingsMenu };
-  overview = { ...overview, config: { model: "saved-model" }, pendingApprovals: [{ id: 1 }],
-    rateLimits: { primary: { usedPercent: 25 } } };
-  now += 3000;
-  await events.get("focus")();
-  assert.equal(fullRenders, rendersAtBoot);
-  assert.equal(settingsMenu.hidden, false, "silent refresh leaves the open menu alone");
-  assert.equal(ui.state.formCustomModel, "unsaved-model");
-  assert.equal(ui.state.formEffort, "high");
-  assert.match(nodes["quota-region"].innerHTML, /75%/);
-  assert.deepEqual([...timers.values()].map((timer) => timer.delay), [5000]);
-
-  ui.state.tab = "approvals";
   const approval = {
     id: 1, epoch: 2, method: "item/tool/requestUserInput",
     params: { questions: [{ id: "answer", question: "Continue?" }] },
   };
-  overview = { ...overview, pendingApprovals: [approval] };
-  const field = (epoch, value) => ({ name: "answer", value, form: { dataset: { epoch, requestId: "1" } } });
-  let input = field("2", "未提交");
-  let approvalRenders = 0;
-  nodes["tab-content"] = {
-    dataset: { tab: "approvals" },
-    contains: (element) => element === input,
-    querySelectorAll: (selector) => selector === "[data-answer-form] input" ? [input] : [],
-    set innerHTML(html) {
-      approvalRenders++;
-      assert.match(html, /Continue\?/);
-      input = field(String(overview.pendingApprovals[0].epoch), "");
-    },
-  };
+  overview = { ...overview, config: { model: "saved-model" }, pendingApprovals: [approval],
+    rateLimits: { primary: { usedPercent: 60 } }, threads: [{ ...thread, updatedAt: 3 }] };
+  now += 3000;
+  await events.get("focus")();
+  assert.equal(calls.at(-1)[0], "codex_ui_thread_action", "the reader still refreshes with both drawers open");
+  assert.equal(fullRenders.length, rendersAtBoot, "drawer toggles and silent refresh leave the workspace mounted");
+  assert.equal(settingsMenu.hidden, false, "silent refresh leaves the open menu alone");
+  assert.equal(ui.state.formCustomModel, "unsaved-model");
+  assert.equal(ui.state.formEffort, "high");
+  assert.match(nodes["quota-region"].innerHTML, /40%/);
+  assert.match(nodes["quota-summary"].innerHTML, /var\(--warn\).*40%/);
+  assert.equal(approvalsToggle.hidden, false);
+  assert.equal(approvalsDrawer.hidden, false, "the first approval opens the drawer");
+  assert.equal(approvalsToggle["aria-expanded"], "true");
+  assert.equal(approvalsToggle.caret.textContent, "▴");
+  assert.equal(nodes["approval-count"].textContent, 1);
+  assert.deepEqual([...timers.values()].map((timer) => timer.delay), [5000]);
+
+  assert.equal(approvalRenders, 1);
+  input.value = "未提交";
+  const focusedInput = input;
   document.activeElement = input;
   now += 3000;
   await events.get("focus")();
-  assert.equal(approvalRenders, 0, "focused approval inputs are left untouched");
+  assert.equal(approvalRenders, 1, "focused approval inputs are left untouched");
+  assert.equal(input, focusedInput);
   assert.equal(input.value, "未提交");
   document.activeElement = null;
   now += 3000;
   await events.get("focus")();
-  assert.equal(approvalRenders, 1);
+  assert.equal(approvalRenders, 2);
   assert.equal(input.value, "未提交", "draft survives losing focus");
   overview = { ...overview, pendingApprovals: [{ ...approval, epoch: 3 }] };
   now += 3000;
   await events.get("focus")();
   assert.equal(input.value, "", "an ID reused in a new epoch does not inherit a draft");
+
+  approvalsToggle.click();
+  assert.equal(approvalsDrawer.hidden, true);
+  assert.equal(approvalsToggle.hidden, false);
+  assert.equal(approvalsToggle["aria-expanded"], "false");
+  await ui.refresh({ silent: true });
+  assert.equal(approvalsDrawer.hidden, true, "polling does not reopen a manually closed queue");
+  approvalsToggle.click();
+  assert.equal(approvalsDrawer.hidden, false);
+  input.value = "stale draft";
+  overview = { ...overview, pendingApprovals: [] };
+  await ui.refresh({ silent: true });
+  assert.equal(approvalsToggle.hidden, true);
+  assert.equal(approvalsDrawer.hidden, true);
+  assert.equal(ui.state.approvalsOpen, false);
+  overview = { ...overview, pendingApprovals: [{ ...approval, epoch: 3 }] };
+  await ui.refresh({ silent: true });
+  assert.equal(approvalsDrawer.hidden, false, "a new queue opens automatically again");
+  assert.equal(input.value, "", "an empty queue discards old drafts");
+
+  ui.state.settingsDirty = true;
+  settingsToggle.click();
+  assert.equal(settingsMenu.hidden, true);
+  await ui.refresh({ silent: true });
+  assert.equal(ui.state.formCustomModel, "unsaved-model", "dirty settings survive while the drawer is closed");
+  assert.equal(fullRenders.length, rendersAtBoot);
 });
 
 it("uses fast paginated summary turns and lazy readTurnItems for UI reader without duplicating JSON text", async () => {

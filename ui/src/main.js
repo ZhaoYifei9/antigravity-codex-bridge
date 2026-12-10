@@ -178,7 +178,9 @@ const I18N = {
 
 const state = {
   lang: (navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en",
-  tab: "threads",
+  settingsOpen: false,
+  approvalsOpen: false,
+  _tabInitialized: false,
   viewMode: "grouped", // "grouped" | "flat"
   loading: true,
   busy: false,
@@ -288,6 +290,14 @@ function readerThreadChanged(previous, next) {
     isThreadRunning(previous) !== isThreadRunning(next);
 }
 
+function threadActivityAt(thread) {
+  return Number(thread.updatedAt ?? thread.createdAt ?? 0);
+}
+
+function latestThreadFirst(a, b) {
+  return threadActivityAt(b) - threadActivityAt(a);
+}
+
 function groupThreadsByProject(threads) {
   const map = new Map();
   for (const th of threads) {
@@ -307,7 +317,7 @@ function groupThreadsByProject(threads) {
       map.set(key, group);
     }
     group.threads.push(th);
-    const ts = Number(th.updatedAt || th.createdAt || 0);
+    const ts = threadActivityAt(th);
     if (ts > group.latestAt) group.latestAt = ts;
     if (isThreadRunning(th)) group.runningCount += 1;
     if (th.isLoaded) group.loadedCount += 1;
@@ -315,9 +325,7 @@ function groupThreadsByProject(threads) {
   const groups = Array.from(map.values());
   groups.sort((a, b) => b.latestAt - a.latestAt);
   for (const g of groups) {
-    g.threads.sort(
-      (a, b) => Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)
-    );
+    g.threads.sort(latestThreadFirst);
   }
   return groups;
 }
@@ -340,8 +348,7 @@ function dedupeThreads(threads) {
       byId.set(thread.id, thread);
       continue;
     }
-    const newer = Number(thread.updatedAt ?? thread.createdAt ?? 0) >
-      Number(current.updatedAt ?? current.createdAt ?? 0);
+    const newer = threadActivityAt(thread) > threadActivityAt(current);
     const [preferred, other] = newer ? [thread, current] : [current, thread];
     byId.set(thread.id, {
       ...preferred,
@@ -354,17 +361,20 @@ function dedupeThreads(threads) {
 
 function applyOverview(payload, { append = false, silent = false } = {}) {
   if (!payload || typeof payload !== "object") return;
+  const hadApprovals = approvalCount() > 0;
   const incoming = payload.threads || [];
   const threads = append ? [...(state.data?.threads || []), ...incoming] : incoming;
   state.data = { ...payload, threads: dedupeThreads(threads) };
 
-  if (payload.initialTab && !state._tabInitialized) {
-    state.tab = payload.initialTab;
-    state._tabInitialized = true;
-  }
+  if (!state.settingsDirty && (!silent || !state.settingsOpen)) syncFormFromData();
+  const initialTab = state._tabInitialized ? null : payload.initialTab;
+  state._tabInitialized = true;
+  if (initialTab === "settings") state.settingsOpen = true;
+  const hasApprovals = approvalCount() > 0;
+  if (initialTab === "approvals" || (!hadApprovals && hasApprovals)) state.approvalsOpen = true;
+  else if (hadApprovals && !hasApprovals) state.approvalsOpen = false;
   state.loading = false;
-  initDefaultExpanded(state.data.threads || []);
-  if (!silent || (!state.settingsDirty && state.tab !== "settings")) syncFormFromData();
+  initDefaultExpanded(state.data.threads);
   if (silent) renderSilentOverview();
   else render();
   schedulePoll();
@@ -421,12 +431,12 @@ async function fetchOverview({ silent, forceReader }) {
         (silent && (state.busy || state.loadingMore))) return;
     const id = state.inspectedThreadId;
     const previous = state.data?.threads?.find((th) => th.id === id);
-    const next = overview.threads?.find((th) => th.id === id);
     if (overview.connected) lastRefreshAt = Date.now();
     applyOverview(overview, { silent });
+    const next = state.data?.threads?.find((th) => th.id === id);
     const updateReader = silent && (isThreadRunning(next || state.inspectedDetail?.thread) ||
       readerThreadChanged(previous, next));
-    if (id != null && state.tab === "threads" && (forceReader || updateReader)) {
+    if (id != null && (forceReader || updateReader)) {
       await inspectThread(id, { refresh: true, silent });
     }
   } catch (err) {
@@ -694,14 +704,17 @@ function closeReader() {
   focus?.focus({ preventScroll: true });
 }
 
+function readerNearBottom(scroll) {
+  return scroll?.clientHeight > 0 && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 48;
+}
+
 function renderReaderRegion({ stickToBottom = false } = {}) {
   const region = document.getElementById("threads-reader");
   if (!region) return;
   const threadId = state.inspectedThreadId ?? "";
   const previous = region.dataset.thread === threadId ? region.querySelector("#reader-scroll") : null;
   const top = previous?.scrollTop ?? 0;
-  const atBottom = stickToBottom && previous && previous.clientHeight > 0 &&
-    previous.scrollHeight - previous.clientHeight - top <= 48;
+  const atBottom = stickToBottom && readerNearBottom(previous);
   const focusedTitle = region.contains(document.activeElement) && document.activeElement === region.querySelector("h2");
   region.dataset.thread = threadId;
   region.closest(".threads-layout").classList.toggle("has-selection", state.inspectedThreadId != null);
@@ -764,6 +777,7 @@ async function saveSettings() {
       model: modelVal,
       reasoningEffort: effortVal,
     });
+    state.settingsDirty = false;
     if (res?.overview) applyOverview(res.overview);
     setToast(t("saved"), "ok");
   } catch (err) {
@@ -790,8 +804,16 @@ function quotaColor(remainingPct) {
   return "var(--danger)";
 }
 
+function remainingQuota(quotaWindow) {
+  return Math.max(0, 100 - Math.max(0, Math.min(100, Number(quotaWindow.usedPercent ?? 0))));
+}
+
+function rateLimits() {
+  return state.data?.rateLimits?.rateLimits || state.data?.rateLimits;
+}
+
 function renderQuotaContent() {
-  const rl = state.data?.rateLimits?.rateLimits || state.data?.rateLimits;
+  const rl = rateLimits();
   if (!rl || rl.error || (!rl.primary && !rl.secondary)) {
     return `<div class="card-title">${esc(t("quotaTitle"))}</div><div class="brand-sub">${esc(t("quotaUnavailable"))}</div>`;
   }
@@ -810,8 +832,7 @@ function renderQuotaContent() {
 
   const rows = windows
     .map(({ label, win }) => {
-      const used = Math.max(0, Math.min(100, Number(win.usedPercent ?? 0)));
-      const rem = Math.max(0, 100 - used);
+      const rem = remainingQuota(win);
       const resetStr = win.resetsAt ? ` · ${t("resets")}: ${formatReset(win.resetsAt)}` : "";
       return `
         <div class="quota-row">
@@ -1057,7 +1078,7 @@ function renderTaskRow(th, { showPath = false } = {}) {
   const selected = state.inspectedThreadId === th.id;
   const running = isThreadRunning(th);
   const dot = running ? "running" : th.isLoaded ? "loaded" : "";
-  const meta = [formatRelativeTime(th.updatedAt || th.createdAt), th.model, showPath && shortenPath(th.cwd)].filter(Boolean).join(" · ");
+  const meta = [formatRelativeTime(threadActivityAt(th)), th.model, showPath && shortenPath(th.cwd)].filter(Boolean).join(" · ");
   return `<button class="task-row${selected ? " selected" : ""}" data-inspect="${esc(th.id)}" aria-current="${selected}" title="${esc(title)}">
     <span class="task-title-line">
       <span class="status-dot ${dot}" title="${esc(running ? t("running") : th.isLoaded ? t("loaded") : t("idle"))}"></span>
@@ -1092,10 +1113,11 @@ function renderThreadsListContent() {
   }
 
   if (state.viewMode === "flat") {
+    const sorted = [...filtered].sort(latestThreadFirst);
     return `
       <div class="project-group">
         <div class="task-list" style="border-top:none">
-          ${filtered.map((th) => renderTaskRow(th, { showPath: true })).join("")}
+          ${sorted.map((th) => renderTaskRow(th, { showPath: true })).join("")}
         </div>
       </div>
       ${loadMoreHtml}`;
@@ -1296,7 +1318,7 @@ function renderSettingsTab() {
   ).join("");
 
   return `
-    <div class="grid">
+    <div class="settings-drawer-grid">
       <div class="card" id="quota-region">${renderQuotaContent()}</div>
       <div class="card">
         <div class="card-title">${esc(t("settingsTitle"))}</div>
@@ -1330,24 +1352,103 @@ function renderSettingsTab() {
 
 const BRAND_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="18" height="18"><g fill="none" stroke="currentColor" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"><path d="M62 42 82 22h13l11 11v13L77 75H63l-6-6"/><path d="M66 86 46 106H33L22 95V82l29-29h14l6 6" opacity="0.72"/></g></svg>`;
 
+function approvalCount() {
+  return state.data?.pendingApprovals?.length ?? 0;
+}
+
 function overviewChrome() {
   const connected = Boolean(state.data?.connected);
   const modeLabel = state.data?.activeMode || state.data?.mode || "daemon";
   const version = state.data?.daemon?.appServerVersion || state.data?.daemon?.cliVersion || "";
-  const approvalCount = (state.data?.pendingApprovals || []).length;
   const threadCount = (state.data?.threads || []).length;
+  const primary = rateLimits()?.primary;
   return {
     subtitle: `${t("subtitle")}${version ? ` · v${version}` : ""}`,
     connectionClass: `pill ${connected ? "ok" : "danger"}`,
     connectionText: connected ? `${t("connected")} (${modeLabel})` : t("disconnected"),
     threadBadge: `${threadCount}${state.data?.nextCursor ? "+" : ""}`,
-    approvalCount,
+    approvalCount: approvalCount(),
+    remaining: primary ? remainingQuota(primary) : null,
   };
 }
 
+function renderQuotaSummary(remaining) {
+  return remaining == null ? "" :
+    `<span class="dot quota-dot" aria-hidden="true" style="background:${quotaColor(remaining)}"></span>${remaining}%`;
+}
+
+function drawerCaret(open) {
+  return open ? "▴" : "▾";
+}
+
+function approvalFields(drawer) {
+  return Array.from(drawer?.querySelectorAll("[data-answer-form] input") || []);
+}
+
+function approvalDraftKey(input) {
+  return JSON.stringify([input.form.dataset.epoch, input.form.dataset.requestId, input.name]);
+}
+
+function approvalDrafts(drawer) {
+  return new Map(approvalFields(drawer).map((input) => [approvalDraftKey(input), input.value]));
+}
+
+function restoreApprovalDrafts(drawer, drafts) {
+  for (const input of approvalFields(drawer)) input.value = drafts.get(approvalDraftKey(input)) ?? "";
+}
+
+function syncHomeDrawers(chrome, { refreshApprovals = false, rebuildSettings = false } = {}) {
+  const readerScroll = document.getElementById("reader-scroll");
+  const pinReader = readerNearBottom(readerScroll);
+  const approvalsOpen = chrome.approvalCount > 0 && state.approvalsOpen;
+  const approvalsToggle = document.getElementById("toggle-approvals-btn");
+  approvalsToggle.hidden = chrome.approvalCount === 0;
+  approvalsToggle.setAttribute("aria-expanded", String(approvalsOpen));
+  approvalsToggle.querySelector(".toggle-caret").textContent = drawerCaret(approvalsOpen);
+  document.getElementById("approval-count").textContent = chrome.approvalCount;
+
+  const settingsToggle = document.getElementById("toggle-settings-btn");
+  settingsToggle.classList.toggle("active", state.settingsOpen);
+  settingsToggle.setAttribute("aria-expanded", String(state.settingsOpen));
+  settingsToggle.querySelector(".toggle-caret").textContent = drawerCaret(state.settingsOpen);
+  const quota = document.getElementById("quota-summary");
+  quota.hidden = chrome.remaining == null;
+  quota.innerHTML = renderQuotaSummary(chrome.remaining);
+
+  const approvals = document.getElementById("approvals-drawer");
+  const settings = document.getElementById("settings-drawer");
+  approvals.hidden = !approvalsOpen;
+  settings.hidden = !state.settingsOpen;
+  document.getElementById("home-drawers").hidden = !approvalsOpen && !state.settingsOpen;
+
+  if (refreshApprovals && chrome.approvalCount === 0) {
+    approvals.replaceChildren();
+  } else if (refreshApprovals && approvalsOpen && !approvals.contains(document.activeElement)) {
+    // Leave focused controls (including IME composition) alone.
+    const drafts = approvalDrafts(approvals);
+    const top = approvals.scrollTop;
+    approvals.innerHTML = renderApprovalsTab();
+    restoreApprovalDrafts(approvals, drafts);
+    bindApprovalEvents(approvals);
+    approvals.scrollTop = top;
+  }
+
+  const modelSelect = settings.querySelector("#model-select");
+  if (state.settingsOpen) {
+    if (rebuildSettings) renderSettingsDrawer(settings);
+    else {
+      const region = document.getElementById("quota-region");
+      if (region) region.innerHTML = renderQuotaContent();
+      positionModelMenu(modelSelect);
+    }
+  } else if (modelSelect) {
+    setModelMenuOpen(modelSelect, false);
+  }
+  if (pinReader) readerScroll.scrollTop = readerScroll.scrollHeight - readerScroll.clientHeight;
+}
+
 function renderSilentOverview() {
-  const body = document.getElementById("tab-content");
-  if (!body || body.dataset.tab !== state.tab) {
+  if (!document.getElementById("threads-list-region")) {
     render();
     return;
   }
@@ -1357,28 +1458,13 @@ function renderSilentOverview() {
   document.getElementById("connection-status").className = chrome.connectionClass;
   document.getElementById("connection-text").textContent = chrome.connectionText;
   document.getElementById("thread-count").textContent = chrome.threadBadge;
-  const approvalBadge = document.getElementById("approval-count");
-  approvalBadge.textContent = chrome.approvalCount;
-  approvalBadge.classList.toggle("alert", chrome.approvalCount > 0);
   const error = document.getElementById("overview-error");
   error.hidden = !state.data?.error;
   error.textContent = state.data?.error || "";
 
-  if (state.tab === "threads") {
-    renderThreadsRegion();
-    if (state.inspectedThreadId != null) renderReaderRegion({ stickToBottom: true });
-  } else if (state.tab === "settings") {
-    document.getElementById("quota-region").innerHTML = renderQuotaContent();
-  } else if (!body.contains(document.activeElement)) {
-    // Leave focused controls (including IME composition) alone. Keep drafts
-    // for the same approval even after focus has moved outside the form.
-    const fields = () => Array.from(body.querySelectorAll("[data-answer-form] input"));
-    const key = (input) => JSON.stringify([input.form.dataset.epoch, input.form.dataset.requestId, input.name]);
-    const drafts = new Map(fields().map((input) => [key(input), input.value]));
-    body.innerHTML = renderApprovalsTab();
-    for (const input of fields()) input.value = drafts.get(key(input)) ?? "";
-    bindApprovalEvents(body);
-  }
+  syncHomeDrawers(chrome, { refreshApprovals: true });
+  renderThreadsRegion();
+  if (state.inspectedThreadId != null) renderReaderRegion({ stickToBottom: true });
 }
 
 function render() {
@@ -1386,29 +1472,26 @@ function render() {
   if (!root) return;
 
   const chrome = overviewChrome();
-
-  let bodyHtml = "";
-  if (state.loading && !state.data) {
-    bodyHtml = `<div class="empty">${esc(t("loading"))}</div>`;
-  } else if (state.tab === "threads") {
-    bodyHtml = renderThreadsTab();
-  } else if (state.tab === "approvals") {
-    bodyHtml = renderApprovalsTab();
-  } else {
-    bodyHtml = renderSettingsTab();
-  }
+  const approvalsOpen = chrome.approvalCount > 0 && state.approvalsOpen;
+  const bodyHtml = state.loading && !state.data
+    ? `<div class="empty">${esc(t("loading"))}</div>`
+    : renderThreadsTab();
 
   const listScroll = root.querySelector("#threads-list-region")?.scrollTop ?? 0;
   const readerScroll = root.querySelector("#reader-scroll")?.scrollTop ?? 0;
   const sameReader = root.querySelector("#threads-reader")?.dataset.thread === state.inspectedThreadId;
+  const drafts = approvalDrafts(root.querySelector("#approvals-drawer"));
   root.innerHTML = `
-    <div class="shell${state.tab === "threads" ? " shell-threads" : ""}">
+    <div class="shell shell-threads">
       <div class="topbar">
         <div class="brand">
           <div class="brand-icon">${BRAND_LOGO_SVG}</div>
           <div>
             <div class="brand-title">${esc(t("title"))}</div>
-            <div class="brand-sub" id="bridge-subtitle">${esc(chrome.subtitle)}</div>
+            <div class="brand-meta">
+              <div class="brand-sub" id="bridge-subtitle">${esc(chrome.subtitle)}</div>
+              <span class="badge" id="thread-count" title="${esc(t("tabThreads"))}">${chrome.threadBadge}</span>
+            </div>
           </div>
         </div>
         <div class="topbar-actions">
@@ -1416,6 +1499,17 @@ function render() {
             <span class="dot"></span>
             <span id="connection-text">${esc(chrome.connectionText)}</span>
           </span>
+          <button type="button" id="toggle-approvals-btn" class="btn sm alert-toggle"
+            aria-controls="approvals-drawer" aria-expanded="${approvalsOpen}"${chrome.approvalCount ? "" : " hidden"}>
+            ${esc(t("tabApprovals"))} <span id="approval-count" class="badge alert">${chrome.approvalCount}</span>
+            <span class="toggle-caret" aria-hidden="true">${drawerCaret(approvalsOpen)}</span>
+          </button>
+          <button type="button" id="toggle-settings-btn" class="btn sm drawer-toggle${state.settingsOpen ? " active" : ""}"
+            aria-controls="settings-drawer" aria-expanded="${state.settingsOpen}">
+            ${esc(t("tabSettings"))}
+            <span id="quota-summary" class="quota-summary" title="${esc(t("windowPrimary"))}"${chrome.remaining == null ? " hidden" : ""}>${renderQuotaSummary(chrome.remaining)}</span>
+            <span class="toggle-caret" aria-hidden="true">${drawerCaret(state.settingsOpen)}</span>
+          </button>
           <button id="lang-btn" class="btn sm">${state.lang === "zh" ? "EN" : "中文"}</button>
           <button id="refresh-btn" class="btn sm" ${state.busy ? "disabled" : ""}>${esc(t("refresh"))}</button>
         </div>
@@ -1424,21 +1518,15 @@ function render() {
       ${state.toast ? `<div class="toast ${esc(state.toast.kind)}">${esc(state.toast.message)}</div>` : ""}
       <div class="toast error" id="overview-error" ${state.data?.error ? "" : "hidden"}>${esc(state.data?.error)}</div>
 
-      <div class="tabs">
-        <button class="tab-btn ${state.tab === "threads" ? "active" : ""}" data-tab="threads">
-          ${esc(t("tabThreads"))} <span class="badge" id="thread-count">${chrome.threadBadge}</span>
-        </button>
-        <button class="tab-btn ${state.tab === "approvals" ? "active" : ""}" data-tab="approvals">
-          ${esc(t("tabApprovals"))} <span id="approval-count" class="badge ${chrome.approvalCount > 0 ? "alert" : ""}">${chrome.approvalCount}</span>
-        </button>
-        <button class="tab-btn ${state.tab === "settings" ? "active" : ""}" data-tab="settings">
-          ${esc(t("tabSettings"))}
-        </button>
+      <div id="home-drawers" class="home-drawers"${approvalsOpen || state.settingsOpen ? "" : " hidden"}>
+        <section id="approvals-drawer" class="home-drawer approvals-drawer" aria-labelledby="toggle-approvals-btn"${approvalsOpen ? "" : " hidden"}>${chrome.approvalCount ? renderApprovalsTab() : ""}</section>
+        <section id="settings-drawer" class="home-drawer settings-drawer" aria-labelledby="toggle-settings-btn"${state.settingsOpen ? "" : " hidden"}>${renderSettingsTab()}</section>
       </div>
 
-      <div id="tab-content" data-tab="${state.loading && !state.data ? "" : state.tab}">${bodyHtml}</div>
+      <main id="workspace-content">${bodyHtml}</main>
     </div>`;
 
+  restoreApprovalDrafts(root.querySelector("#approvals-drawer"), drafts);
   bindEvents(root);
   const list = root.querySelector("#threads-list-region");
   if (list) list.scrollTop = listScroll;
@@ -1554,13 +1642,15 @@ function bindEvents(root) {
     render();
   });
 
-  root.querySelectorAll("[data-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.tab = btn.getAttribute("data-tab");
-      state._tabInitialized = true;
-      if (state.tab === "settings" && !state.settingsDirty) syncFormFromData();
-      render();
-    });
+  root.querySelector("#toggle-approvals-btn")?.addEventListener("click", () => {
+    if (!approvalCount()) return;
+    state.approvalsOpen = !state.approvalsOpen;
+    syncHomeDrawers(overviewChrome(), { refreshApprovals: state.approvalsOpen });
+  });
+  root.querySelector("#toggle-settings-btn")?.addEventListener("click", () => {
+    state.settingsOpen = !state.settingsOpen;
+    if (state.settingsOpen && !state.settingsDirty) syncFormFromData();
+    syncHomeDrawers(overviewChrome(), { rebuildSettings: state.settingsOpen });
   });
 
   const searchInput = root.querySelector("#search-input");
@@ -1617,14 +1707,36 @@ function bindEvents(root) {
   const reader = root.querySelector("#threads-reader");
   if (reader) bindReaderEvents(reader);
 
-  bindApprovalEvents(root);
+  const approvals = root.querySelector("#approvals-drawer");
+  if (approvals) bindApprovalEvents(approvals);
+  const settings = root.querySelector("#settings-drawer");
+  if (settings) bindSettingsEvents(settings);
+}
 
-  bindSettingsEvents(root);
+function positionModelMenu(component) {
+  const menu = component?.querySelector(".select-menu");
+  if (!menu || menu.hidden) return;
+
+  // The fixed menu can escape the drawer's scroll area but stays inside the host viewport.
+  const anchor = component.querySelector(".select-trigger").getBoundingClientRect();
+  const viewportHeight = document.documentElement.clientHeight;
+  const gap = 4;
+  const margin = 8;
+  const below = viewportHeight - anchor.bottom - gap - margin;
+  const above = anchor.top - gap - margin;
+  const maxHeight = Math.min(280, viewportHeight / 2);
+  menu.style.left = `${anchor.left}px`;
+  menu.style.width = `${anchor.width}px`;
+  const openAbove = below < Math.min(maxHeight, menu.scrollHeight) && above > below;
+  menu.style.top = openAbove ? "auto" : `${Math.max(margin, anchor.bottom + gap)}px`;
+  menu.style.bottom = openAbove ? `${Math.max(margin, viewportHeight - anchor.top + gap)}px` : "auto";
+  menu.style.maxHeight = `${Math.max(0, Math.min(maxHeight, openAbove ? above : below))}px`;
 }
 
 function setModelMenuOpen(component, open) {
   component.querySelector(".select-menu").hidden = !open;
   component.querySelector(".select-trigger").setAttribute("aria-expanded", String(open));
+  if (open) positionModelMenu(component);
 }
 
 function bindModelMenuDismissal() {
@@ -1640,6 +1752,16 @@ function bindModelMenuDismissal() {
     component.querySelector(".select-trigger").focus();
     event.preventDefault();
   });
+  const reposition = () => positionModelMenu(document.getElementById("model-select"));
+  document.addEventListener("scroll", (event) => {
+    if (event.target.id === "settings-drawer") reposition();
+  }, true);
+  window.addEventListener("resize", reposition);
+}
+
+function renderSettingsDrawer(drawer) {
+  drawer.innerHTML = renderSettingsTab();
+  bindSettingsEvents(drawer);
 }
 
 function bindSettingsEvents(root) {
@@ -1657,7 +1779,7 @@ function bindSettingsEvents(root) {
         }
         state.settingsDirty = true;
         setModelMenuOpen(component, false);
-        render();
+        renderSettingsDrawer(root);
         const focusTarget = state.formModel === "__custom__" ? "#custom-model-input" : "#model-select-trigger";
         root.querySelector(focusTarget)?.focus();
       });
